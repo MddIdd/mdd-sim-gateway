@@ -8906,22 +8906,45 @@ class _HashedAssets(StaticFiles):
         return response
 
 
+def _webui_file(webui_dir: str, full_path: str) -> str | None:
+    """The regular file under the WebUI build that `full_path` names, or None.
+
+    The request path is decoded before it gets here and may contain "..", a leading "/" or
+    other odd input; whatever it is, only a file that really lies inside the build directory
+    (after resolving symlinks) is ever returned.
+    """
+    if not full_path or "\x00" in full_path:
+        return None
+    try:
+        root = os.path.realpath(webui_dir)
+        candidate = os.path.realpath(os.path.join(root, full_path.lstrip("/\\")))
+    except (OSError, ValueError):
+        return None
+    if not candidate.startswith(root + os.sep):
+        return None
+    try:
+        return candidate if os.path.isfile(candidate) else None
+    except (OSError, ValueError):
+        return None
+
+
+def spa(full_path: str):
+    # Unknown API paths must stay real 404s. Returning index.html here makes clients parse a
+    # missing endpoint as a successful empty feature (and hid the removed stack API).
+    if full_path == "api" or full_path.startswith("api/"):
+        return JSONResponse({"detail": "API endpoint not found"}, status_code=404)
+    candidate = _webui_file(WEBUI_DIR, full_path)
+    if candidate:
+        # Everything else at the root -- the logo, the icons -- is small, rarely changed and
+        # not hashed, so it revalidates like the page itself.
+        return FileResponse(candidate, headers={"Cache-Control": INDEX_CACHE_CONTROL})
+    index = os.path.join(WEBUI_DIR, "index.html")
+    if os.path.isfile(index):
+        return FileResponse(index, headers={"Cache-Control": INDEX_CACHE_CONTROL})
+    return JSONResponse({"error": "webui not built"}, status_code=404)
+
+
 if os.path.isdir(WEBUI_DIR):
     app.mount("/assets", _HashedAssets(directory=os.path.join(WEBUI_DIR, "assets")),
               name="assets")
-
-    @app.get("/{full_path:path}")
-    def spa(full_path: str):
-        # Unknown API paths must stay real 404s. Returning index.html here makes clients parse a
-        # missing endpoint as a successful empty feature (and hid the removed stack API).
-        if full_path == "api" or full_path.startswith("api/"):
-            return JSONResponse({"detail": "API endpoint not found"}, status_code=404)
-        candidate = os.path.join(WEBUI_DIR, full_path)
-        if full_path and os.path.isfile(candidate):
-            # Everything else at the root -- the logo, the icons -- is small, rarely changed and
-            # not hashed, so it revalidates like the page itself.
-            return FileResponse(candidate, headers={"Cache-Control": INDEX_CACHE_CONTROL})
-        index = os.path.join(WEBUI_DIR, "index.html")
-        if os.path.isfile(index):
-            return FileResponse(index, headers={"Cache-Control": INDEX_CACHE_CONTROL})
-        return JSONResponse({"error": "webui not built"}, status_code=404)
+    app.get("/{full_path:path}")(spa)

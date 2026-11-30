@@ -1,8 +1,8 @@
 {
   "schema": 1,
   "release": {
-    "version": "1.14.4",
-    "kind": "main"
+    "version": "1.14.5",
+    "kind": "patch"
   },
   "auto_update": {
     "version": "1.14.3",

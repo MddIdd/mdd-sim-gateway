@@ -148,17 +148,18 @@ def canonical_images(repository: str, version: str) -> dict[str, str]:
 
 
 def rewrite_compose(source: str, images: dict[str, str]) -> str:
-    """Replace only the four release image references, preserving user edits and comments."""
+    """Replace MDD registry or local image references, preserving user edits and comments."""
     changed: set[str] = set()
     output = []
     image_line = re.compile(
         r"^(?P<indent>\s*)image:\s*(?P<quote>['\"]?)"
-        r"ghcr\.io/[^/\s'\"]+/mdd-sim-gateway-(?P<component>control|hardware|egress)"
+        r"(?:ghcr\.io/[^/\s'\"]+/mdd-sim-gateway-|mdd-sim-gateway/)"
+        r"(?P<component>control|hardware|egress)"
         r"(?::[^\s'\"]+|@sha256:[0-9a-f]{64})(?P=quote)"
         r"(?P<suffix>\s*(?:#.*)?)$")
     engine_line = re.compile(
         r"^(?P<indent>\s*)MDD_ENGINE_IMAGE:\s*(?P<quote>['\"]?)"
-        r"ghcr\.io/[^/\s'\"]+/mdd-sim-gateway-engine"
+        r"(?:ghcr\.io/[^/\s'\"]+/mdd-sim-gateway-engine|mdd-sim-gateway/engine)"
         r"(?::[^\s'\"]+|@sha256:[0-9a-f]{64})(?P=quote)"
         r"(?P<suffix>\s*(?:#.*)?)$")
     for line in source.splitlines(keepends=True):
@@ -466,6 +467,9 @@ def perform(project: Path, version: str, repository: str, network_path: Path,
     old_engine_ids = {}
     try:
         compose = find_compose(project)
+        # Reject unsupported layouts before downloading/importing images or taking a backup.
+        # Re-read and rewrite again at the switch so intervening user edits are preserved.
+        rewrite_compose(compose.read_text(encoding="utf-8"), canonical_images(repository, version))
         # The release being replaced, read before it is overwritten below. Its images are the
         # rollback, including an Engine no line happened to be running at update time.
         previous_ids = previous_image_ids(project)

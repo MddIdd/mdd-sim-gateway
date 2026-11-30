@@ -4,6 +4,14 @@ All notable changes follow Keep a Changelog and Semantic Versioning.
 
 ## [Unreleased]
 
+### Fixed
+
+- Container updates now recognize local `mdd-sim-gateway/control`, `hardware`, `egress`
+  and `engine` image references, including custom tags, alongside GHCR references.
+  A gateway using locally patched images can upgrade to an official release without
+  renaming its running images. Unsupported Compose layouts are rejected before image
+  downloads, imports and backup, while the switch still re-reads the latest configuration.
+
 ## [1.14.2] - 2026-11-18
 
 Stable release. Automatic update targets remain v1.14.0. Includes the per-line

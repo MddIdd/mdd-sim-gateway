@@ -11,6 +11,9 @@ All notable changes follow Keep a Changelog and Semantic Versioning.
   A gateway using locally patched images can upgrade to an official release without
   renaming its running images. Unsupported Compose layouts are rejected before image
   downloads, imports and backup, while the switch still re-reads the latest configuration.
+- The Devices page no longer lets the device list spill over the settings panel when an
+  unrecognized USB device is listed. The "Try this device" card now stacks inside the
+  device column, and keeps a readable width in the scrolling strip on narrow screens (#278).
 
 ## [1.14.3] - 2026-11-30
 

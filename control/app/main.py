@@ -490,6 +490,11 @@ class Hub:
         # When each line last became healthy, so a failure can be attributed. A line that
         # carried IMS for a long time and then broke is not evidence against its exit node.
         self.ok_since: dict[str, float] = {}
+        # Country -> the exit (node, config) a line was last seen registered over, and when.
+        # Outlives the line's own healthy stretch on purpose: a restart that fails right after
+        # a registration must not let a public DNS/STUN probe condemn the node that just
+        # carried IKE and SIP (issue #275).
+        self.exit_carried_ims: dict[str, dict] = {}
         # Latest host snapshot, sampled by host_health_poller so HTTP never shells out.
         self.host_snapshot: dict = {}
         self.host_alerts: list[dict] = []
@@ -1757,6 +1762,9 @@ def _proxy_context(iid: str):
 
 
 def _with_proxy_health(inst: dict, st: dict) -> dict:
+    if not proxy_health.enabled(cfg.get_settings()):
+        # Switched off: no probe result exists, so none is shown — not even a stale one.
+        return proxy_health.annotate(st, None)
     context = _proxy_context(str(inst["id"])) if st.get("state") != "STOPPED" else None
     return proxy_health.annotate(st, hub.proxy_health.snapshot(context))
 
@@ -1766,7 +1774,10 @@ async def proxy_health_poller():
     while True:
         try:
             contexts = {}
-            for inst in cfg.list_instances():
+            # The operator turned the probe off (issue #275): send nothing through any exit
+            # and forget earlier verdicts so re-enabling starts from a clean slate.
+            instances = cfg.list_instances() if proxy_health.enabled(cfg.get_settings()) else []
+            for inst in instances:
                 iid = str(inst["id"])
                 if (not inst.get("enabled", True) or inst.get("provisioning_state") == "draft"
                         or (hub.status_cache.get(iid) or {}).get("state") in (None, "STOPPED")):
@@ -2524,8 +2535,39 @@ def _judge_exit_failure(iid: str, inst: dict, st: dict, stable_for: float,
     return action
 
 
+# How long a registration over an exit keeps a failed DNS/STUN probe from blaming that exit.
+# The probe asks public resolvers and STUN servers, which some proxies block while carrying
+# IKE on UDP 500/4500 perfectly well; a registration is the stronger evidence. Bounded so a
+# node that really dies afterwards is still walked away from, half an hour later at worst.
+EXIT_CARRIED_IMS_SECONDS = 1800.0
+_EXIT_IDENTITY = ("country", "config_fingerprint", "node", "node_tag")
+
+
+def _remember_exit_carried_ims(inst: dict) -> None:
+    """Note that this line's current exit is carrying a registration right now."""
+    try:
+        context = egress.runtime_probe_context(inst, cfg.get_settings())
+    except Exception as exc:  # noqa: bookkeeping must never break status sampling
+        log.debug("cannot identify exit for line %s: %r", inst.get("id"), exc)
+        return
+    if context and context.get("node") and context.get("country"):
+        hub.exit_carried_ims[context["country"]] = {
+            **{key: context.get(key) for key in _EXIT_IDENTITY}, "at": time.monotonic()}
+
+
+def _exit_recently_carried_ims(context: dict) -> bool:
+    seen = hub.exit_carried_ims.get(str(context.get("country") or "")) or {}
+    return (bool(seen) and all(seen.get(key) == context.get(key) for key in _EXIT_IDENTITY)
+            and time.monotonic() - float(seen.get("at") or 0) <= EXIT_CARRIED_IMS_SECONDS)
+
+
 async def _judge_failed_start_exit(iid: str, inst: dict) -> str:
     """Revisit exit attribution when recovery cannot even start a replacement engine."""
+    if not proxy_health.enabled(cfg.get_settings()):
+        # The operator turned the DNS/STUN probe off because it misjudges their exits. No
+        # probe means no evidence against the exit, so nothing here may move it; the normal
+        # retry cadence and the offline notification carry on unchanged.
+        return failover.HOLD
     country = egress.line_country(inst)
     if _peer_line_registered(str(iid), country):
         return failover.HOLD
@@ -2543,6 +2585,11 @@ async def _judge_failed_start_exit(iid: str, inst: dict) -> str:
         if ledger.get("node") == context["node"] and ledger.get("strikes"):
             ledger["strikes"] = 0
             _save_exit_ledgers()
+        return failover.HOLD
+    if _exit_recently_carried_ims(context):
+        log.info("line %s failed startup and the %s exit failed its DNS/STUN probe, but node "
+                 "%s carried an IMS registration within the last %d minutes; not blaming it",
+                 iid, country.upper(), context["node"], EXIT_CARRIED_IMS_SECONDS // 60)
         return failover.HOLD
     log.warning("line %s failed startup and the current %s exit failed its UDP probe; "
                 "re-evaluating node %s", iid, country.upper(), context["node"])
@@ -2666,8 +2713,10 @@ async def _poll_instance_status(inst: dict) -> None:
             asyncio.create_task(_verify_ims_msisdn(iid, inst))
         if st["state"] == "OK":
             asyncio.create_task(_maybe_run_keepalive(iid, inst))
-        st = _with_status_activity(iid, _with_proxy_health(
-            inst, apply_health(iid, inst, st, runtime.get("container_id"))))
+        st = apply_health(iid, inst, st, runtime.get("container_id"))
+        if st.get("state") == "OK":
+            _remember_exit_carried_ims(inst)
+        st = _with_status_activity(iid, _with_proxy_health(inst, st))
         hub.status_cache[iid] = st
         if held_previous and previous_sampled_at is not None:
             # apply_health(OK) clears health and its related cache bookkeeping. Restore the
@@ -2721,9 +2770,6 @@ def _with_status_activity(iid: str, st: dict) -> dict:
         next_action = ("Verify the SIM PIN before automatic setup can continue."
                        if str(st.get("reason_code") or "").startswith("pin_")
                        else "Restart the line after resolving the reported problem.")
-    elif state == "OK" and (st.get("proxy_health") or {}).get("state") == "failed":
-        current = proxy_health.REASON
-        next_action = "Check or change the proxy, then run the connectivity check again."
     elif state == "OK":
         current = "IMS is registered and the line is being monitored"
         next_action = "Automatic recovery will run if the connection is lost."
@@ -4529,10 +4575,9 @@ def _vowifi_capability(desired: bool, observed: dict, running: bool,
     else:
         raw = str((line_status or {}).get("state") or (line_status or {}).get("label") or "").lower()
         if raw in {"ok", "working", "registered"}:
-            warning = (line_status or {}).get("proxy_health") or {}
-            actual = "degraded" if warning.get("state") == "failed" else "on"
-            if actual == "degraded":
-                error = proxy_health.REASON
+            # Registered is registered: a failed public DNS/STUN probe cannot outrank IKE and
+            # SIP crossing the same exit right now (issue #275).
+            actual = "on"
         elif raw in {"error", "failed", "stopped"}:
             actual = "error"
             error = str((line_status or {}).get("reason") or (line_status or {}).get("detail") or "")
@@ -5427,6 +5472,8 @@ def api_put_settings(body: dict):
             raise HTTPException(400, "invalid new-device defaults")
         if any(not isinstance(value, bool) for value in defaults.values()):
             raise HTTPException(400, "new-device defaults must be boolean")
+    if "proxy_udp_check" in body and not isinstance(body["proxy_udp_check"], bool):
+        raise HTTPException(400, "proxy UDP check must be true or false")
     if "line_offline_notify_minutes" in body:
         minutes = body.get("line_offline_notify_minutes")
         if isinstance(minutes, bool) or not isinstance(minutes, int) \
@@ -5594,6 +5641,8 @@ async def _test_egress_country(country: str):
                 raise HTTPException(503, "country exit has no UDP test endpoint")
             try:
                 latency = await asyncio.to_thread(egress.test_udp_proxy, host, port)
+            except egress.UdpProbeUnanswered as exc:
+                raise HTTPException(503, {"message": str(exc), "advisory": True}) from exc
             except egress.EgressError as exc:
                 raise HTTPException(503, str(exc)) from exc
             return {"ok": True, "country": country, "node": latest.get("node") or "",
@@ -5618,8 +5667,12 @@ async def api_egress_profile_test(profile_id: str, body: dict | None = None):
         latency = await asyncio.to_thread(egress.test_proxy_profile, profile)
     except egress.EgressError as exc:
         # The parsed view travels with the failure: it is what tells an operator whether the
-        # gateway read their link the same way their other client did.
-        raise HTTPException(503, {"message": str(exc), "parsed": parsed}) from exc
+        # gateway read their link the same way their other client did. "advisory" marks the
+        # weak kind — the node relayed UDP but public DNS/STUN stayed silent, which some
+        # proxies cause while carrying IKE fine (issue #275). Saving the node never depends
+        # on this test either way.
+        raise HTTPException(503, {"message": str(exc), "parsed": parsed,
+                                  "advisory": isinstance(exc, egress.UdpProbeUnanswered)}) from exc
     return {"ok": True, "profile_id": profile_id, "latency_ms": latency, "parsed": parsed}
 
 
@@ -6329,6 +6382,8 @@ async def api_proxy_health_check(iid: str):
         raise HTTPException(404, "no such instance")
     if not inst.get("enabled", True) or _cached_line_status(inst).get("state") == "STOPPED":
         raise HTTPException(409, "The VoWiFi line is stopped")
+    if not proxy_health.enabled(cfg.get_settings()):
+        raise HTTPException(409, "The proxy UDP check is turned off in Settings")
     context = _proxy_context(iid)
     if context is None:
         raise HTTPException(409, "This line does not use a proxy")

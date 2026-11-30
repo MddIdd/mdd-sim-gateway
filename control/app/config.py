@@ -97,6 +97,12 @@ DEFAULTS = {
         # Minutes an enabled line may stay off the network before the line_offline notification
         # is sent. Short outages are the retry policy's job; this is for the ones it is losing.
         "line_offline_notify_minutes": 10,
+        # Advisory DNS/STUN round trip through each line's proxy exit (proxy_health.py). Some
+        # proxies block STUN or port 53 yet carry IKE on UDP 500/4500 perfectly well, so the
+        # operator can turn it off (issue #275). Kept outside "proxy" on purpose: that block's
+        # fingerprint identifies the running exit, and flipping a diagnostic must not look
+        # like an exit change. Live IMS registration always outranks this probe either way.
+        "proxy_udp_check": True,
         # Proactive IKEv2 SA rekey. IKEv2 does NOT negotiate SA lifetime on the wire (RFC 7296
         # dropped it), so rekey timing is local policy (3GPP TS 24.302 clause 7.2.2C: use a
         # configured value, else an implementation value). We rekey the CHILD (ESP) SA every

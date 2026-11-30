@@ -47,7 +47,7 @@ function DeviceStatusBadges({ device }) {
     ['vowifi', capabilityBadgeState(device, 'vowifi', vowifi), 'VoWiFi'],
   ]
   return <span className="u-badge-row">{badges.map(([key, state, label]) =>
-    <Badge key={key} state={state}>{`${label} · ${t(key === 'vowifi' && device.status?.state === 'OK' && device.status?.proxy_health?.state === 'failed' ? 'Proxy UDP connectivity problem' : `cap.${state}`)}`}</Badge>)}</span>
+    <Badge key={key} state={state}>{`${label} · ${t(`cap.${state}`)}`}</Badge>)}</span>
 }
 
 function exitNodeLabel(device, t) {
@@ -118,7 +118,7 @@ function LineActivity({ device, compact = false }) {
   const retryMax = Number(activity.retry_max || status.retry?.max || 0)
   return <div className={`u-line-activity ${compact ? 'compact' : ''}`}>
     <div className="u-line-activity-head"><b>{t('Backend activity')}</b><Badge state={actual}>{t(status.label || `cap.${actual}`)}</Badge></div>
-    {!compact && status.reason && (status.state !== 'OK' || status.proxy_health?.state === 'failed') && <p className="u-line-reason"><b>{t('Reason')}:</b> {t(status.reason)}</p>}
+    {!compact && status.reason && status.state !== 'OK' && <p className="u-line-reason"><b>{t('Reason')}:</b> {t(status.reason)}</p>}
     <div className="u-line-step"><span>{t('Now')}</span><b>{t(current)}</b></div>
     {next && <div className="u-line-step"><span>{t('Next')}</span><b>{t(next, { seconds: activity.seconds || status.automatic_retry_in || 0 })}</b></div>}
     {retryMax > 0 && status.state !== 'OK' && <div className="u-line-retry">
@@ -145,8 +145,7 @@ export function CapabilitySwitch({ device, kind, onChanged, showToast, compact =
   const canDisableWhileStarting = !submitting && c.desired && (c.actual === 'starting' || c.actual === 'stopping')
   const switchDisabled = (pending && !canDisableWhileStarting) || unavailable
   const title = kind === 'cellular' ? t('4G network') : kind === 'flight' ? t('Flight mode') : t('VoWiFi / WiFi Calling')
-  const proxyWarning = kind === 'vowifi' && device.status?.state === 'OK' && device.status?.proxy_health?.state === 'failed'
-  const canRetry = kind === 'vowifi' && c.desired && ['off', 'degraded', 'error'].includes(c.actual) && !unavailable && !proxyWarning
+  const canRetry = kind === 'vowifi' && c.desired && ['off', 'degraded', 'error'].includes(c.actual) && !unavailable
   const change = async (next, retry = false) => {
     const other = capability(device, kind === 'cellular' ? 'vowifi' : 'cellular')
     const impact = retry
@@ -749,6 +748,8 @@ function EyeIcon({ open }) {
   return <svg className="u-eye-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M2.4 12s3.5-6 9.6-6 9.6 6 9.6 6-3.5 6-9.6 6-9.6-6-9.6-6Z"/><circle cx="12" cy="12" r="2.7"/>{!open && <path d="M4 4 20 20"/>}</svg>
 }
 
+const UDP_PROBE_ADVISORY = 'The node relayed UDP, but public DNS/STUN servers did not answer through it. Some proxies block these while VoWiFi (IKE on UDP 500/4500) still works, so this result is advisory — you can still save and use the node.'
+
 export function EgressPage({ showToast }) {
   const { t, language } = useI18n()
   const [s, setS] = useState(null)
@@ -835,8 +836,11 @@ export function EgressPage({ showToast }) {
       const message = translated === raw && !/[.:]/.test(raw)
         ? t('UDP test failed. Check the proxy address, credentials, protocol and UDP support.')
         : translated
-      setProfileTests(x => ({ ...x, [id]: { ok: false, error: message, parsed: detail?.parsed } }))
-      showToast(message)
+      // The node relayed UDP but public DNS/STUN stayed silent. Some proxies block those while
+      // carrying VoWiFi's IKE (UDP 500/4500) fine, so this is a hint, not a verdict (#275).
+      const advisory = !!detail?.advisory
+      setProfileTests(x => ({ ...x, [id]: { ok: false, advisory, error: message, parsed: detail?.parsed } }))
+      showToast(advisory ? t(UDP_PROBE_ADVISORY) : message)
     }
   }
   /** How the gateway read a pasted link. The SNI names the operator's own server, so it
@@ -870,7 +874,7 @@ export function EgressPage({ showToast }) {
         ? t('Exit test passed via {node} · {latency} ms', { node: result.node, latency: result.latency_ms })
         : t('Exit test passed · {latency} ms', { latency: result.latency_ms }))
     } catch (e) {
-      showToast(e.message)
+      showToast(e.data?.detail?.advisory ? `${t(UDP_PROBE_ADVISORY)} (${e.message})` : e.message)
     } finally {
       setExitTests(x => ({ ...x, [country]: { busy: false } }))
     }
@@ -879,7 +883,7 @@ export function EgressPage({ showToast }) {
   const available = COUNTRY_CODES.filter(code => !proxy.exits?.[code]).sort((a, b) => countryLabel(a, language).localeCompare(countryLabel(b, language)))
   const save = async () => { setSaving(true); try { await api.saveSettings(s); setSavedProxy(JSON.stringify(s.proxy || {})); await api.refreshEgress(); showToast(t('Saved')); setTimeout(loadLive, 1000) } catch (e) { showToast(`${t('Error')}: ${e.message}`) } finally { setSaving(false) } }
   return <div className="u-page">
-    <div className="card u-panel u-routing-policy"><div className="u-card-head"><div><h2>{t('Country proxy routing')}</h2><p>{t('When enabled, VoWiFi uses the proxy assigned to its SIM country and never falls back to the default network if that exit fails.')}</p></div><div className="u-head-actions"><Badge state={proxy.enabled && live ? 'on' : 'off'}>{proxy.enabled ? (liveLoading ? `${t('Loading')}…` : live ? t('Enabled') : t('Status unavailable')) : t('Disabled')}</Badge><label className="u-title-toggle"><span>{t('Enable country proxy exits')}</span><input type="checkbox" className="u-toggle" checked={!!proxy.enabled} onChange={e => patch({ enabled: e.target.checked })} /></label></div></div><p className="u-routing-impact">{proxy.enabled ? t('On: each line uses its country exit. If the proxy or UDP validation fails, only that line’s VoWiFi stops; it will not leak through the host’s default network.') : t('Off: country exits are bypassed and VoWiFi uses the host’s default network. Country assignments and proxy settings are kept for later.')}</p>{Object.values(profiles).some(profile => profile.type === 'existing') && <><label>{t('Existing sing-box config')}</label><input className="mono" value={proxy.existing_singbox_config || ''} onChange={e => patch({ existing_singbox_config: e.target.value })} placeholder="/etc/sing-box/config.json" /></>}</div>
+    <div className="card u-panel u-routing-policy"><div className="u-card-head"><div><h2>{t('Country proxy routing')}</h2><p>{t('When enabled, VoWiFi uses the proxy assigned to its SIM country and never falls back to the default network if that exit fails.')}</p></div><div className="u-head-actions"><Badge state={proxy.enabled && live ? 'on' : 'off'}>{proxy.enabled ? (liveLoading ? `${t('Loading')}…` : live ? t('Enabled') : t('Status unavailable')) : t('Disabled')}</Badge><label className="u-title-toggle"><span>{t('Enable country proxy exits')}</span><input type="checkbox" className="u-toggle" checked={!!proxy.enabled} onChange={e => patch({ enabled: e.target.checked })} /></label></div></div><p className="u-routing-impact">{proxy.enabled ? t('On: each line uses its country exit. If the proxy or UDP validation fails, only that line’s VoWiFi stops; it will not leak through the host’s default network.') : t('Off: country exits are bypassed and VoWiFi uses the host’s default network. Country assignments and proxy settings are kept for later.')}</p><label className="u-title-toggle u-udp-check-toggle"><span>{t('Background proxy UDP check (DNS/STUN)')}</span><input type="checkbox" className="u-toggle" checked={s.proxy_udp_check !== false} onChange={e => setS(x => ({ ...x, proxy_udp_check: e.target.checked }))} /></label><p className="u-note">{t(s.proxy_udp_check !== false ? 'On: each line’s exit is checked periodically with public DNS/STUN. A failed check is only a hint and never overrides a registered line.' : 'Off: no DNS/STUN checks are sent. Use this when your proxy blocks STUN but VoWiFi works. Exit problems are then judged only from the line’s own tunnel and registration.')}</p>{Object.values(profiles).some(profile => profile.type === 'existing') && <><label>{t('Existing sing-box config')}</label><input className="mono" value={proxy.existing_singbox_config || ''} onChange={e => patch({ existing_singbox_config: e.target.value })} placeholder="/etc/sing-box/config.json" /></>}</div>
     <div className="u-section-title u-proxy-library-head"><div><h2>{t('Proxy library')}</h2><p>{t('Add reusable subscriptions, individual nodes, or SOCKS5 proxies, then assign them to country exits below.')}</p></div><div className="u-proxy-toolbar"><button className="u-icon-button" type="button" aria-pressed={revealSensitive} onClick={() => setRevealSensitive(x => !x)} title={t(revealSensitive ? 'Hide sensitive information' : 'Show sensitive information')}><EyeIcon open={revealSensitive}/><span>{t('Sensitive information')}</span></button><button className="btn btn-primary" onClick={openAddProfile}>{t('+ Add proxy')}</button></div></div>
     {!Object.keys(profiles).length ? <Empty title={t('No proxies configured')} detail={t('Add a subscription, individual node, or SOCKS5 proxy above.')} /> : <div className="u-proxy-list">{Object.entries(profiles).map(([id, profile]) => {
       const usedBy = Object.entries(proxy.exits || {}).filter(([, ex]) => ex.profile_id === id).map(([country]) => countryLabel(country, language))
@@ -905,10 +909,12 @@ export function EgressPage({ showToast }) {
         {['node', 'socks5'].includes(profile.type) && profileTests[id] && !profileTests[id].busy
           && <div className={`u-test-row ${profileTests[id].ok ? 'is-ok' : 'is-error'}`}>
             <span className="u-test-verdict">
-              {profileTests[id].ok ? `${t('Passed')} · ${profileTests[id].latency} ms` : t('Failed')}
+              {profileTests[id].ok ? `${t('Passed')} · ${profileTests[id].latency} ms` : t(profileTests[id].advisory ? 'No DNS/STUN answer (advisory)' : 'Failed')}
             </span>
             {parsedSummary(profileTests[id].parsed)
               && <span className="u-test-parsed" title={t('How this gateway read the link')}>{parsedSummary(profileTests[id].parsed)}</span>}
+            {!profileTests[id].ok && profileTests[id].advisory
+              && <span className="u-test-detail">{t(UDP_PROBE_ADVISORY)}</span>}
             {!profileTests[id].ok && profileTests[id].error
               && <span className="u-test-detail">{profileTests[id].error}</span>}
           </div>}

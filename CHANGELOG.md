@@ -4,7 +4,24 @@ All notable changes follow Keep a Changelog and Semantic Versioning.
 
 ## [Unreleased]
 
+### Added
+
+- Settings → Country proxy routing has a "Background proxy UDP check (DNS/STUN)" switch
+  (`proxy_udp_check`, on by default) (#275). Turning it off stops all DNS/STUN probes
+  through the exits, hides the probe result and stops a failed engine start from using a
+  probe as evidence against the exit; recovery keeps its normal retry cadence and the
+  offline notification still applies. The switch sits outside `proxy`, so toggling it does
+  not change the exit fingerprint or restart the egress.
+
 ### Fixed
+
+- A registered line is no longer relabelled "Proxy UDP connectivity problem" or reported as
+  degraded when the DNS/STUN probe fails (#275). Some proxies block STUN and port 53 but
+  carry IKE on UDP 500/4500 normally. The probe result is now shown as a quiet note beside
+  the registration. A failed probe after a failed engine start also no longer counts against
+  a node that carried an IMS registration on the same configuration in the last 30 minutes.
+  Manual "Test UDP" results are marked advisory when the node relayed UDP but no DNS/STUN
+  target answered. Saving a node never depended on the test.
 
 - Container updates now recognize local `mdd-sim-gateway/control`, `hardware`, `egress`
   and `engine` image references, including custom tags, alongside GHCR references.

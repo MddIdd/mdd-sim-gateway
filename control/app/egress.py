@@ -66,6 +66,14 @@ class EpdgPlaceholderError(EgressError):
         super().__init__(message)
 
 
+class UdpProbeUnanswered(EgressError):
+    """The exit accepted the UDP relay, but no public DNS/STUN target answered through it.
+
+    Weak evidence by nature: some proxies block STUN and port 53 yet carry IKE on UDP
+    500/4500, which these probes never touch (issue #275). Callers present it as advisory.
+    """
+
+
 def udp_probe_targets() -> list[str]:
     """Public resolvers the UDP probe may use, in order.
 
@@ -247,7 +255,11 @@ def _udp_probe_once(host: str, port: int, probe: tuple, timeout: float,
         with socket.socket(family, socket.SOCK_DGRAM) as udp:
             udp.settimeout(timeout)
             udp.sendto(packet, (relay_host, relay_port))
-            response, _ = udp.recvfrom(4096)
+            try:
+                response, _ = udp.recvfrom(4096)
+            except socket.timeout as exc:
+                # The SOCKS handshake and relay both worked; only this target stayed silent.
+                raise UdpProbeUnanswered("timed out") from exc
         if len(response) < 10 or response[0:3] != b"\x00\x00\x00":
             raise EgressError("SOCKS5 proxy returned an invalid UDP response")
         # Skip the variable SOCKS destination header before reading the answer itself.
@@ -323,14 +335,19 @@ def test_udp_proxy(host: str, port: int, timeout: float = 8.0,
     per_probe = max(2.0, timeout / len(plan))
     deadline = time.monotonic() + timeout
     failures = []
+    unanswered = True
     for index, probe in enumerate(plan):
         if index and time.monotonic() >= deadline:
             break
         try:
             return _udp_probe_once(host, port, probe, per_probe, username, password)
         except (EgressError, OSError, ValueError, struct.error) as exc:
+            unanswered = unanswered and isinstance(exc, UdpProbeUnanswered)
             failures.append(f"{probe[0]}/{probe[1]}: {exc}")
-    raise EgressError("UDP test failed — " + "; ".join(failures))
+    # Only "the relay worked but nobody answered" is the weak, advisory kind of failure. A
+    # refused connection, rejected credentials or a refused ASSOCIATE is a real one.
+    error = UdpProbeUnanswered if unanswered and failures else EgressError
+    raise error("UDP test failed — " + "; ".join(failures))
 
 
 def _free_loopback_port() -> int:
@@ -565,7 +582,7 @@ def test_proxy_profile(profile: dict, timeout: float = 8.0) -> int:
                 _stop_process(xray_process)
                 details = [text for text in (_process_detail(xray_process),
                                              _process_detail(sing_process)) if text]
-                raise EgressError(
+                raise type(exc)(
                     f"{exc}" + (f" — {' ;; '.join(details)}" if details else "")) from exc
         finally:
             _stop_process(sing_process)

@@ -80,6 +80,41 @@ class FailedStartFailoverTests(unittest.IsolatedAsyncioTestCase):
         self.reselect.assert_not_called()
         self.assertEqual(main.hub.exit_ledgers[self.inst["id"]]["strikes"], 1)
 
+    async def test_disabled_udp_check_never_probes_or_blames_the_exit(self):
+        self.settings["proxy_udp_check"] = False
+        for _ in range(4):
+            await self.recover()
+        self.probe.assert_not_called()
+        self.reselect.assert_not_called()
+        self.assertNotIn(self.inst["id"], main.hub.exit_ledgers)
+        # Recovery itself carries on at its normal cadence.
+        self.assertGreater(self.health["next_retry_at"], time.monotonic())
+
+    async def test_enabled_check_on_a_never_registered_line_keeps_the_existing_walk(self):
+        self.settings["proxy_udp_check"] = True
+        for _ in range(3):
+            await self.recover()
+        self.reselect.assert_called_once()
+
+    async def test_exit_that_recently_carried_a_registration_is_not_condemned(self):
+        main._remember_exit_carried_ims(self.inst)
+        for _ in range(4):
+            await self.recover()
+        self.assertEqual(self.probe.call_count, 4)
+        self.reselect.assert_not_called()
+        self.assertNotIn(self.inst["id"], main.hub.exit_ledgers)
+        # The shield is bounded: a node that really died is still walked away from later.
+        main.hub.exit_carried_ims["us"]["at"] -= main.EXIT_CARRIED_IMS_SECONDS + 1
+        await self.recover()
+        self.assertEqual(main.hub.exit_ledgers[self.inst["id"]]["strikes"], 1)
+
+    async def test_registration_over_another_node_does_not_shield_this_one(self):
+        main._remember_exit_carried_ims(self.inst)
+        self.state["exits"]["us"].update(node="node-b", node_tag="exit-us-1")
+        await self.recover()
+        self.assertEqual(main.hub.exit_ledgers[self.inst["id"]]["node"], "node-b")
+        self.assertEqual(main.hub.exit_ledgers[self.inst["id"]]["strikes"], 1)
+
     async def test_manual_pin_is_not_probed_or_changed(self):
         self.state["exits"]["us"]["selection"] = "manual"
         for _ in range(4):

@@ -11,6 +11,70 @@ from host import mdd_container_update
 
 
 class ContainerComposeRewriteTests(unittest.TestCase):
+    def test_local_custom_and_registry_images_can_be_mixed(self):
+        source = """services:
+  control:
+    image: mdd-sim-gateway/control:dev-fix
+    environment:
+      MDD_ENGINE_IMAGE: ghcr.io/example/mdd-sim-gateway-engine:v1.0.0
+      KEEP_ME: mdd-sim-gateway/control:unrelated-setting
+  hardware:
+    image: 'mdd-sim-gateway/hardware:v1.0.0-local-fix' # keep
+  egress:
+    image: ghcr.io/example/mdd-sim-gateway-egress:v1.0.0
+"""
+        images = mdd_container_update.canonical_images("example/project", "2.0.0")
+        updated = mdd_container_update.rewrite_compose(source, images)
+        for image in images.values():
+            self.assertIn(image, updated)
+        self.assertIn("KEEP_ME: mdd-sim-gateway/control:unrelated-setting", updated)
+        self.assertIn("' # keep", updated)
+
+    def test_all_local_images_and_digest_references_preserve_quotes_and_crlf(self):
+        source = ("services:\r\n"
+                  '  control:\r\n    image: "mdd-sim-gateway/control:custom"\r\n'
+                  '    environment:\r\n      MDD_ENGINE_IMAGE: "mdd-sim-gateway/engine:latest" # engine\r\n'
+                  "  hardware:\r\n    image: mdd-sim-gateway/hardware@sha256:" + "a" * 64 + "\r\n"
+                  "  egress:\r\n    image: mdd-sim-gateway/egress:custom\r\n")
+        images = mdd_container_update.canonical_images("example/project", "2.0.0")
+        updated = mdd_container_update.rewrite_compose(source, images)
+        self.assertIn('image: "' + images["control"] + '"\r\n', updated)
+        self.assertIn('MDD_ENGINE_IMAGE: "' + images["engine"] + '" # engine\r\n', updated)
+        self.assertNotIn("\n", updated.replace("\r\n", ""))
+        for image in images.values():
+            self.assertIn(image, updated)
+
+    def test_unrelated_local_image_names_still_fail_closed(self):
+        images = mdd_container_update.canonical_images("example/project", "2.0.0")
+        for name in ("other/control:custom", "mdd-sim-gateway/control-extra:custom"):
+            with self.subTest(name=name), self.assertRaisesRegex(
+                    mdd_container_update.mdd_update.UpdateError, "control"):
+                mdd_container_update.rewrite_compose(f"    image: {name}\n", images)
+
+    def test_unsupported_compose_fails_before_download_import_and_backup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "update").mkdir()
+            source = "services:\n  control:\n    image: other/control:custom\n"
+            compose = root / "compose.yaml"
+            compose.write_text(source)
+            status = mdd_container_update.mdd_update.Status(root / "status.json", "2.0.0")
+            with patch.object(mdd_container_update.docker, "from_env") as docker_client, \
+                    patch.object(mdd_container_update.mdd_update, "fetch_release_asset") as fetch, \
+                    patch.object(mdd_container_update, "run") as run, \
+                    patch.object(operations, "create_local_backup") as backup:
+                with self.assertRaisesRegex(mdd_container_update.mdd_update.UpdateError,
+                                            "Compose image references"):
+                    mdd_container_update.perform(root, "2.0.0", "example/project",
+                                                 root / "network.json", status)
+                docker_client.assert_not_called()
+                fetch.assert_not_called()
+                run.assert_not_called()
+                backup.assert_not_called()
+            self.assertEqual(compose.read_text(), source)
+            self.assertEqual(json.loads(status.path.read_text())["state"], "failed")
+            self.assertEqual(list((root / "update").iterdir()), [])
+
     def test_only_release_image_references_change(self):
         source = """name: mdd-sim-gateway
 services:
@@ -267,6 +331,7 @@ class ContainerUpdateLaunchTests(unittest.TestCase):
             env = {"MDD_CONTAINER_STACK": "1", "MDD_HOST_DATA": "/volume1/docker/mdd",
                    "MDD_ENGINE_NETWORK": "mdd-engine", "MDD_ENGINE_DIRECT_NETWORK": "mdd-uplink"}
             with patch.object(config, "DATA_DIR", str(root)), patch.dict(os.environ, env), \
+                    patch.object(config, "get_settings", return_value={}), \
                     patch.object(operations.docker, "from_env", return_value=client):
                 result = operations.launch_container_update()
 

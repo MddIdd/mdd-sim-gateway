@@ -19,6 +19,16 @@ REASON = ("The current proxy repeatedly failed UDP connectivity checks. Incoming
           "calls may fail. Check or change the proxy.")
 
 
+def enabled(settings: dict | None) -> bool:
+    """Whether the operator allows the DNS/STUN probe at all (settings.proxy_udp_check).
+
+    Off means no evidence is gathered — not that the exit passed. Callers that would have
+    acted on a failed probe must treat "off" as "nothing known" and fall back to the
+    attribution they already had.
+    """
+    return (settings or {}).get("proxy_udp_check", True) is not False
+
+
 class Monitor:
     def __init__(self):
         self.results = {}
@@ -106,10 +116,14 @@ class Monitor:
 
 
 def annotate(status, health):
-    """Keep the registration state authoritative; expose the independent warning to UIs.
+    """Keep the registration state authoritative; expose the independent probe result to UIs.
 
     Existing recovery, failover, outage notifications and call routing continue to consume
-    the registration state. A failed public UDP probe is not a proven carrier outage.
+    the registration state. A failed public UDP probe is not a proven carrier outage — and
+    on a registered line it is contradicted outright: IKE on UDP 500/4500 is crossing this
+    exit right now, while the probe only asked public DNS/STUN servers, which some proxies
+    block (issue #275). So a registered line keeps its registered label; the probe result
+    travels alongside in ``proxy_health`` for the UI to show as a quiet note.
     """
     result = {**status}
     result.pop("proxy_health", None)
@@ -117,6 +131,4 @@ def annotate(status, health):
         result["proxy_health"] = health
     if result.get("state") == "OK":
         result.update(label="IMS registered", reason_code="ok", reason="IMS registration is active.")
-        if health and health["state"] == "failed":
-            result.update(label=LABEL, reason_code="proxy_udp_failed", reason=REASON)
     return result

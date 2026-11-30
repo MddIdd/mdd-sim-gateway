@@ -217,19 +217,79 @@ class ProxyWarningIntegrationTests(unittest.IsolatedAsyncioTestCase):
         stop.assert_not_called()
         reselect.assert_not_called()
         activity = main._with_status_activity(self.inst["id"], st)
-        self.assertIn("proxy", activity["activity"]["next"])
+        # Registered outranks the probe (issue #275): no "change the proxy" advice either.
+        self.assertNotIn("proxy", activity["activity"]["next"])
+        self.assertNotIn("proxy", activity["activity"]["current"])
 
-    def test_device_snapshots_and_warnings_agree_and_recovery_clears_text(self):
+    def test_registered_line_is_never_downgraded_by_a_failed_probe(self):
         st = proxy_health.annotate(self.base, self.warning)
+        self.assertEqual(st["label"], "IMS registered")
+        self.assertEqual(st["reason_code"], "ok")
+        self.assertEqual(st["proxy_health"]["state"], "failed")
         native = device_state.native_vowifi_capability(True, True, st)
         modem = main._vowifi_capability(True, {"actual": {"vowifi_bridge_active": True}}, True, st)
         for view in (native, modem):
-            self.assertEqual(view["actual"], "degraded")
-            self.assertEqual(view["reason"], proxy_health.REASON)
+            self.assertEqual(view["actual"], "on")
+            self.assertEqual(view["reason"], "")
         cleared = proxy_health.annotate(st, {"state": "passed", "checked_at": 124})
         self.assertEqual(cleared["label"], "IMS registered")
         self.assertEqual(cleared["reason_code"], "ok")
         self.assertEqual(device_state.native_vowifi_capability(True, True, cleared)["actual"], "on")
+
+    async def test_repeated_failed_probes_do_not_relabel_a_registered_line(self):
+        """The issue #275 reproduction: STUN-blocking exit, line registered, two failed rounds."""
+        monitor = proxy_health.Monitor()
+        context = {"country": "gb", "proxy_host": "mdd-egress", "proxy_port": 1080, "node": "one"}
+        with patch.object(main.hub, "proxy_health", monitor), \
+                patch.object(main, "_proxy_context", return_value=context), \
+                patch.object(main.cfg, "get_settings", return_value={}), \
+                patch.object(egress, "test_udp_proxy", side_effect=egress.UdpProbeUnanswered("x")):
+            await monitor.refresh(context, lambda: context)
+            monitor.results[monitor.key(context)]["completed"] -= 31
+            await monitor.refresh(context, lambda: context)
+            self.assertEqual(monitor.snapshot(context)["state"], "failed")
+            st = main._with_proxy_health(self.inst, self.base)
+        await monitor.close()
+        self.assertEqual(st["state"], "OK")
+        self.assertEqual(st["reason_code"], "ok")
+        self.assertNotEqual(st["label"], proxy_health.LABEL)
+        self.assertEqual(st["proxy_health"]["state"], "failed")
+
+    async def test_disabled_check_sends_no_probe_and_shows_no_result(self):
+        settings = {"proxy_udp_check": False}
+        context = {"country": "gb", "proxy_host": "mdd-egress", "proxy_port": 1080}
+        with patch.object(main.cfg, "get_settings", return_value=settings), \
+                patch.object(main.cfg, "list_instances", return_value=[self.inst]), \
+                patch.object(main.hub, "status_cache", {self.inst["id"]: self.base}), \
+                patch.object(main, "_proxy_context", return_value=context), \
+                patch.object(main.hub.proxy_health, "snapshot", return_value=self.warning), \
+                patch.object(main.hub.proxy_health, "refresh", new=AsyncMock()) as refresh, \
+                patch.object(egress, "test_udp_proxy") as probe, \
+                patch.object(main.asyncio, "sleep", new=AsyncMock(side_effect=asyncio.CancelledError)):
+            with self.assertRaises(asyncio.CancelledError):
+                await main.proxy_health_poller()
+            refresh.assert_not_awaited()
+            probe.assert_not_called()
+            st = main._with_proxy_health(self.inst, self.base)
+            self.assertNotIn("proxy_health", st)
+            with patch.object(main.cfg, "get_instance", return_value=self.inst), \
+                    patch.object(main, "_cached_line_status", return_value=self.base):
+                with self.assertRaises(main.HTTPException) as raised:
+                    await main.api_proxy_health_check(self.inst["id"])
+            self.assertEqual(raised.exception.status_code, 409)
+
+    def test_setting_defaults_on_and_must_be_boolean(self):
+        self.assertTrue(proxy_health.enabled({}))
+        self.assertTrue(proxy_health.enabled(None))
+        self.assertTrue(main.cfg.DEFAULTS["settings"]["proxy_udp_check"])
+        self.assertFalse(proxy_health.enabled({"proxy_udp_check": False}))
+        self.assertNotIn("proxy_udp_check", main.cfg.DEFAULTS["settings"]["proxy"],
+                         "inside proxy it would change the exit fingerprint")
+        with patch.object(main.cfg, "update_settings") as save:
+            with self.assertRaises(main.HTTPException) as raised:
+                main.api_put_settings({"proxy_udp_check": "off"})
+        self.assertEqual(raised.exception.status_code, 400)
+        save.assert_not_called()
 
     def test_proxy_warning_does_not_hide_sim_registration_or_stopped_errors(self):
         for state in ("STOPPED", "NO_CARD", "REGISTERING", "ERROR"):
@@ -280,6 +340,34 @@ class ProxyWarningIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["proxy_health"]["state"], "unknown")
         self.assertEqual(result["label"], "IMS registered")
         probe.assert_not_called()
+
+
+class AdvisoryProbeFailureTests(unittest.IsolatedAsyncioTestCase):
+    def test_only_silent_targets_make_an_advisory_failure(self):
+        plan = [("dns", "1.1.1.1", 53), ("stun", "stun.example", 3478)]
+        with patch.object(egress, "udp_probe_plan", return_value=plan), \
+                patch.object(egress, "_udp_probe_once",
+                             side_effect=egress.UdpProbeUnanswered("timed out")):
+            with self.assertRaises(egress.UdpProbeUnanswered):
+                egress.test_udp_proxy("127.0.0.1", 1080, 4.0)
+        for error in (egress.EgressError("SOCKS5 username or password was rejected"),
+                      ConnectionRefusedError()):
+            with patch.object(egress, "udp_probe_plan", return_value=plan), \
+                    patch.object(egress, "_udp_probe_once",
+                                 side_effect=[egress.UdpProbeUnanswered("timed out"), error]):
+                with self.assertRaises(egress.EgressError) as raised:
+                    egress.test_udp_proxy("127.0.0.1", 1080, 4.0)
+            self.assertNotIsInstance(raised.exception, egress.UdpProbeUnanswered)
+
+    async def test_manual_node_test_marks_silent_targets_as_advisory(self):
+        profile = {"type": "socks5", "name": "n", "server": "h", "port": 1080}
+        for error, advisory in ((egress.UdpProbeUnanswered("UDP test failed"), True),
+                                (egress.EgressError("SOCKS5 proxy rejected UDP associate"), False)):
+            with patch.object(egress, "test_proxy_profile", side_effect=error), \
+                    patch.object(egress, "describe_proxy_profile", return_value={}):
+                with self.assertRaises(main.HTTPException) as raised:
+                    await main.api_egress_profile_test("p", profile)
+            self.assertIs(raised.exception.detail["advisory"], advisory)
 
 
 if __name__ == "__main__":

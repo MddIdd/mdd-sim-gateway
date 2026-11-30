@@ -312,6 +312,7 @@ label:has(>.u-toggle) { display:flex; align-items:center; gap:10px; min-height:3
 .u-routing-policy .u-card-head { margin:-18px -18px 0; }
 .u-routing-policy .u-card-head p { max-width:680px; line-height:1.5; }
 .u-routing-impact { margin:16px 0 0; padding:12px 14px; border-radius:10px; color:var(--text-dim); background:var(--hover); font-size:12px; line-height:1.55; }
+.u-udp-check-toggle { margin-top:14px!important; white-space:normal; }
 /* A row that outgrows the page drags the whole list wider with it, so the proxy cards
    stopped lining up with every other card on the page. Nothing in here may push past
    the container: long values wrap or ellipsize inside their own column instead. */

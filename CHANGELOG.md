@@ -4,6 +4,16 @@ All notable changes follow Keep a Changelog and Semantic Versioning.
 
 ## [Unreleased]
 
+## [1.14.5] - 2026-11-30
+
+Hotfix for v1.14.4. Automatic update targets remain v1.14.3.
+
+### Fixed
+
+- The web console no longer stays blank after upgrading to v1.14.4. A leftover reference
+  in the VoWiFi status badge threw `ReferenceError: proxyWarning is not defined` on the
+  first render (#275).
+
 ## [1.14.4] - 2026-11-30
 
 Stable release. Automatic update targets remain v1.14.3.

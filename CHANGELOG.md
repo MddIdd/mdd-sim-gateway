@@ -12,6 +12,17 @@ All notable changes follow Keep a Changelog and Semantic Versioning.
   renaming its running images. Unsupported Compose layouts are rejected before image
   downloads, imports and backup, while the switch still re-reads the latest configuration.
 
+## [1.14.3] - 2026-11-30
+
+Security release. All users should upgrade.
+
+### Security
+
+- The WebUI file route could return files from outside the WebUI build directory to
+  requests that were not signed in. Root-level files are now served only when they resolve
+  inside the WebUI build directory; anything else falls back to the app page
+  (GHSA-m72q-99wx-wc7q).
+
 ## [1.14.2] - 2026-11-18
 
 Stable release. Automatic update targets remain v1.14.0. Includes the per-line

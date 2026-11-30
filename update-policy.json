@@ -5,17 +5,17 @@
     "kind": "patch"
   },
   "auto_update": {
-    "version": "1.14.0",
-    "not_before": "2026-11-08T07:23:00Z"
+    "version": "1.14.3",
+    "not_before": "2026-11-30T06:19:00Z"
   },
   "channels": {
     "all": {
-      "version": "1.14.0",
-      "not_before": "2026-11-08T07:23:00Z"
+      "version": "1.14.3",
+      "not_before": "2026-11-30T06:19:00Z"
     },
     "main": {
-      "version": "1.14.0",
-      "not_before": "2026-11-08T07:23:00Z"
+      "version": "1.14.3",
+      "not_before": "2026-11-30T06:19:00Z"
     }
   }
 }

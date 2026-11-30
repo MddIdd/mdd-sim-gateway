@@ -42,6 +42,16 @@ class SpaceRequiredTests(unittest.TestCase):
 
     def _perform(self, project, sizes, staging_free, store_free=None):
         (project / "update").mkdir(parents=True, exist_ok=True)
+        (project / "compose.yaml").write_text("""services:
+  control:
+    image: ghcr.io/example/mdd-sim-gateway-control:v1.0.0
+    environment:
+      MDD_ENGINE_IMAGE: ghcr.io/example/mdd-sim-gateway-engine:v1.0.0
+  hardware:
+    image: ghcr.io/example/mdd-sim-gateway-hardware:v1.0.0
+  egress:
+    image: ghcr.io/example/mdd-sim-gateway-egress:v1.0.0
+""")
         network = project / "network.json"
         with patch.object(cu, "find_compose", return_value=project / "compose.yaml"), \
                 patch.object(cu, "host_arch", return_value="arm64"), \

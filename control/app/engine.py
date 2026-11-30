@@ -479,9 +479,14 @@ def start(inst: dict, settings: dict, dev_mounts: bool = False, reason: str = "r
         epdg = egress.epdg_for(inst)
         try:
             ipaddress.IPv4Address(epdg)
-            epdg_ip = epdg
+            is_literal = True
         except ValueError:
-            epdg_ip = egress.resolve_ipv4_via_socks(selected_exit["proxy_url"], epdg)
+            is_literal = False
+        # Both branches refuse loopback/unroutable peers (EpdgPlaceholderError): relayed
+        # through the exit, IKE to 127.0.0.1 can never be answered and would read as a dead
+        # exit. Checked before the old container is touched, so a running line survives.
+        epdg_ip = (egress.require_usable_epdg_literal(epdg) if is_literal
+                   else egress.resolve_ipv4_via_socks(selected_exit["proxy_url"], epdg))
         # The Engine network is internal and deliberately cannot query public DNS.
         # Render a one-run copy with the resolved peer; the saved line keeps its hostname.
         rendered_inst = {**inst, "epdg": epdg_ip}

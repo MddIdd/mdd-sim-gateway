@@ -53,6 +53,28 @@ _cache: dict[str, tuple[float, str]] = {}
 _probing: set[str] = set()
 
 
+_THIS_NETWORK = ipaddress.ip_network("0.0.0.0/8")
+
+
+def unusable_epdg_address(address) -> bool:
+    """True when an address can never be a carrier's ePDG on the public internet.
+
+    Some carriers keep the standard ePDG name in their zone but point it at 127.0.0.1 (3HK,
+    issue #277) to say "no public ePDG". Handing such an answer to the engine makes it send
+    IKE into the loopback of whatever box relays it, and the line reports an ePDG that "did
+    not answer" -- which also reads as a broken exit. Private ranges are deliberately allowed:
+    a lab or operator-internal ePDG on a LAN is legitimate in direct mode.
+    """
+    try:
+        ip = ipaddress.ip_address(str(address).strip())
+    except ValueError:
+        return True
+    if ip.version == 6 and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return bool(ip.is_loopback or ip.is_unspecified or ip.is_multicast or ip.is_link_local
+                or ip.is_reserved or (ip.version == 4 and ip in _THIS_NETWORK))
+
+
 def epdg_fqdn(mcc: str, mnc: str) -> str:
     return (f"epdg.epc.mnc{str(mnc).zfill(3)}.mcc{str(mcc).zfill(3)}"
             ".pub.3gppnetwork.org")
@@ -60,7 +82,8 @@ def epdg_fqdn(mcc: str, mnc: str) -> str:
 
 def lookup(fqdn: str) -> str:
     """"ok", "nxdomain" (the name does not exist), "placeholder" (the only answers are
-    loopback — the zone exists but the record is a dummy) or "error" (nothing learned)."""
+    loopback/unroutable — the zone exists but the record is a dummy) or "error" (nothing
+    learned)."""
     try:
         infos = socket.getaddrinfo(fqdn, None)
     except socket.gaierror as exc:
@@ -72,7 +95,7 @@ def lookup(fqdn: str) -> str:
     except OSError:
         return "error"
     addresses = {info[4][0] for info in infos}
-    if addresses and all(ipaddress.ip_address(addr).is_loopback for addr in addresses):
+    if addresses and all(unusable_epdg_address(addr) for addr in addresses):
         return "placeholder"
     return "ok"
 

@@ -307,6 +307,20 @@ UDP_PROXY_TYPES = {"ss", "shadowsocks", "trojan", "vless", "vmess", "hysteria2",
 # IKE SA. Addresses are therefore retained well beyond one DNS answer.
 EPDG_ADDRESS_TTL = float(os.environ.get("MDD_EPDG_ADDRESS_TTL", "21600"))
 EPDG_ADDRESS_MAX = int(os.environ.get("MDD_EPDG_ADDRESS_MAX", "64"))
+
+
+def unusable_epdg_address(address: str) -> bool:
+    """Loopback/unspecified/link-local/multicast/reserved: never a carrier ePDG. Mirrors
+    control/app/vowifi_support.unusable_epdg_address (this host script stands alone)."""
+    try:
+        ip = ipaddress.ip_address(str(address).strip())
+    except ValueError:
+        return True
+    return bool(ip.is_loopback or ip.is_unspecified or ip.is_multicast or ip.is_link_local
+                or ip.is_reserved
+                or (ip.version == 4 and ip in ipaddress.ip_network("0.0.0.0/8")))
+
+
 # How long a node that just failed a line is kept out of the candidate pool.
 EXIT_RESELECT_COOLDOWN = float(os.environ.get("MDD_EXIT_RESELECT_COOLDOWN", "900"))
 EXIT_RESELECT_MAX_AGE = float(os.environ.get("MDD_EXIT_RESELECT_MAX_AGE", "600"))
@@ -2964,8 +2978,19 @@ class Orchestrator:
                     state = {"ready": True, "mode": "disabled"}
                 elif exit_state.get("ready") and exit_state.get("mode") != "direct":
                     try:
-                        resolved = self.resolve(host)
-                        if not resolved: raise RuntimeError("ePDG DNS returned no IPv4 address")
+                        answers = self.resolve(host)
+                        if not answers: raise RuntimeError("ePDG DNS returned no IPv4 address")
+                        # Never install a route for a placeholder answer (3HK publishes
+                        # 127.0.0.1): routing loopback into a TUN breaks the host and IKE to
+                        # it can only time out, which would then be blamed on the exit.
+                        resolved = [ip for ip in answers if not unusable_epdg_address(ip)]
+                        if not resolved:
+                            lines_status[iid] = {
+                                **state, "ready": False, "terminal": True,
+                                "error_code": "epdg_placeholder",
+                                "error": "ePDG DNS returned only placeholder addresses: "
+                                         + ", ".join(answers)}
+                            continue
                         addresses = self.retained_epdg_addresses(f"{country}:{host}", resolved)
                         iface = exit_state["interface"]
                         for ip in addresses:

@@ -75,8 +75,10 @@ def classify(swu_state: str | None, retransmits: int | None, stable_seconds: flo
         # The node carried a registered line for long enough to prove it can. Whatever broke
         # afterwards is not the path: a carrier-side problem, or a rekey it failed to survive.
         return BLAMES_ELSEWHERE
-    if reason_code in {"epdg_unresolved", "tunnel_sim_auth", "tunnel_proposal",
-                       "tunnel_rekey_send_error", "client_engine_failure", "wrong_card"}:
+    # epdg_placeholder: the carrier's DNS published a dummy ePDG (127.0.0.1); IKE "timeouts"
+    # towards it would otherwise look exactly like a dead exit (tunnel_network).
+    if reason_code in {"epdg_unresolved", "epdg_placeholder", "tunnel_sim_auth",
+                       "tunnel_proposal", "tunnel_rekey_send_error", "client_engine_failure", "wrong_card"}:
         return BLAMES_ELSEWHERE
     state = str(swu_state or "").upper()
     if retransmits is None:

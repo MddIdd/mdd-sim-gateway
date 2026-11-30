@@ -2572,6 +2572,9 @@ def record_line_state(instance: str, state: str, ts: int | None = None,
                 "tunnel_child_rekey_timeout": 50, "tunnel_ike_rekey_timeout": 50,
                 "tunnel_rekey_send_error": 50, "tunnel_sim_auth": 50,
                 "tunnel_not_authorized": 50, "tunnel_proposal": 50,
+                # Outranks tunnel_network: IKE "timeouts" towards a placeholder ePDG are a
+                # symptom of it, so the outage must end up attributed to the carrier.
+                "epdg_placeholder": 50,
                 "reg_reauth_failed": 50, "maintenance_rebuild": 60,
                 "client_engine_failure": 60,
             }

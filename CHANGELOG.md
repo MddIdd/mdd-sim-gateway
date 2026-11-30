@@ -4,6 +4,44 @@ All notable changes follow Keep a Changelog and Semantic Versioning.
 
 ## [Unreleased]
 
+## [1.14.4] - 2026-11-30
+
+Stable release. Automatic update targets remain v1.14.3.
+
+### Added
+
+- Settings → Country proxy routing has a "Background proxy UDP check (DNS/STUN)" switch
+  (`proxy_udp_check`, on by default) (#275). Turning it off stops all DNS/STUN probes
+  through the exits, hides the probe result and stops a failed engine start from using a
+  probe as evidence against the exit; recovery keeps its normal retry cadence and the
+  offline notification still applies. The switch sits outside `proxy`, so toggling it does
+  not change the exit fingerprint or restart the egress.
+
+### Fixed
+
+- A registered line is no longer relabelled "Proxy UDP connectivity problem" or reported as
+  degraded when the DNS/STUN probe fails (#275). Some proxies block STUN and port 53 but
+  carry IKE on UDP 500/4500 normally. The probe result is now shown as a quiet note beside
+  the registration. A failed probe after a failed engine start also no longer counts against
+  a node that carried an IMS registration on the same configuration in the last 30 minutes.
+  Manual "Test UDP" results are marked advisory when the node relayed UDP but no DNS/STUN
+  target answered. Saving a node never depended on the test.
+
+- Container updates now recognize local `mdd-sim-gateway/control`, `hardware`, `egress`
+  and `engine` image references, including custom tags, alongside GHCR references.
+  A gateway using locally patched images can upgrade to an official release without
+  renaming its running images. Unsupported Compose layouts are rejected before image
+  downloads, imports and backup, while the switch still re-reads the latest configuration.
+- The Devices page no longer lets the device list spill over the settings panel when an
+  unrecognized USB device is listed. The "Try this device" card now stacks inside the
+  device column, and keeps a readable width in the scrolling strip on narrow screens (#278).
+- A carrier whose standard ePDG name resolves only to a placeholder such as `127.0.0.1`
+  (3HK, issue #277) no longer loops on IKE timeouts reported as "the carrier ePDG did not
+  answer". The gateway refuses loopback/unroutable ePDG addresses in both country-exit and
+  direct mode, stops the line with `epdg_placeholder` ("the carrier publishes no public
+  ePDG for this SIM") instead of retrying on a timer, and never counts it against the
+  country exit or switches nodes because of it.
+
 ## [1.14.3] - 2026-11-30
 
 Security release. All users should upgrade.

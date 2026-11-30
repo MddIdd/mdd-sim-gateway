@@ -26,6 +26,7 @@ from copy import deepcopy
 from urllib.parse import unquote, urlsplit
 
 from . import config as cfg
+from .vowifi_support import unusable_epdg_address
 from .egress_contract import current_status, socks_endpoint, proxy_fingerprint
 
 _HERE = os.path.dirname(__file__)
@@ -41,6 +42,36 @@ RESELECT_MIN_STABLE_SECONDS = float(os.environ.get("MDD_EXIT_RESELECT_MIN_STABLE
 
 class EgressError(RuntimeError):
     pass
+
+
+# Reason code shared by the start path, the status machine and the WebUI.
+EPDG_PLACEHOLDER = "epdg_placeholder"
+EPDG_PLACEHOLDER_MESSAGE = (
+    "The carrier publishes no public VoWiFi (ePDG) gateway for this SIM: its DNS answers "
+    "with a placeholder address (such as 127.0.0.1). This is a carrier-side limitation, not a "
+    "problem with the country exit. Set the carrier's real ePDG on the line if you know it.")
+EPDG_UNROUTABLE_MESSAGE = (
+    "The ePDG address configured on this line is a loopback or unroutable address and can "
+    "never reach the carrier. Clear it or enter the carrier's real ePDG.")
+
+
+class EpdgPlaceholderError(EgressError):
+    """The ePDG name resolved, but only to addresses no carrier gateway can have.
+
+    A subclass so callers that only know EgressError still fail closed, but distinct so the
+    start path can report the carrier instead of blaming the exit (and never fail over)."""
+    code = EPDG_PLACEHOLDER
+
+    def __init__(self, message: str = EPDG_PLACEHOLDER_MESSAGE):
+        super().__init__(message)
+
+
+class UdpProbeUnanswered(EgressError):
+    """The exit accepted the UDP relay, but no public DNS/STUN target answered through it.
+
+    Weak evidence by nature: some proxies block STUN and port 53 yet carry IKE on UDP
+    500/4500, which these probes never touch (issue #275). Callers present it as advisory.
+    """
 
 
 def udp_probe_targets() -> list[str]:
@@ -142,6 +173,7 @@ def _dns_ipv4_answer(message: bytes, transaction: bytes) -> str:
     offset = 12
     for _ in range(questions):
         offset = skip_name(offset) + 4
+    placeholders = []
     for _ in range(answers):
         offset = skip_name(offset)
         if offset + 10 > len(message):
@@ -151,8 +183,14 @@ def _dns_ipv4_answer(message: bytes, transaction: bytes) -> str:
         offset += 10
         value = message[offset:offset + length]
         if record_type == 1 and record_class == 1 and length == 4:
-            return socket.inet_ntoa(value)
+            address = socket.inet_ntoa(value)
+            if not unusable_epdg_address(address):
+                return address
+            placeholders.append(address)
         offset += length
+    if placeholders:
+        # The zone exists and answered, but only with a dummy (3HK publishes 127.0.0.1).
+        raise EpdgPlaceholderError()
     raise EgressError("ePDG DNS response had no IPv4 address")
 
 
@@ -217,7 +255,11 @@ def _udp_probe_once(host: str, port: int, probe: tuple, timeout: float,
         with socket.socket(family, socket.SOCK_DGRAM) as udp:
             udp.settimeout(timeout)
             udp.sendto(packet, (relay_host, relay_port))
-            response, _ = udp.recvfrom(4096)
+            try:
+                response, _ = udp.recvfrom(4096)
+            except socket.timeout as exc:
+                # The SOCKS handshake and relay both worked; only this target stayed silent.
+                raise UdpProbeUnanswered("timed out") from exc
         if len(response) < 10 or response[0:3] != b"\x00\x00\x00":
             raise EgressError("SOCKS5 proxy returned an invalid UDP response")
         # Skip the variable SOCKS destination header before reading the answer itself.
@@ -247,14 +289,28 @@ def resolve_ipv4_via_socks(proxy_url: str, name: str, timeout: float = 8.0) -> s
     username = unquote(parsed.username or "")
     password = unquote(parsed.password or "")
     failures = []
+    placeholder = None
     for resolver in udp_probe_targets():
         try:
             return str(_udp_probe_once(parsed.hostname, parsed.port,
                                       ("resolve", resolver, 53, name), timeout,
                                       username, password))
+        except EpdgPlaceholderError as exc:
+            # A real answer, not a transport failure. Ask the remaining resolvers anyway (an
+            # exit could rewrite one of them), but never return the placeholder itself.
+            placeholder = exc
         except (EgressError, OSError, ValueError, struct.error) as exc:
             failures.append(str(exc))
+    if placeholder is not None:
+        raise placeholder
     raise EgressError("ePDG DNS resolution failed through country exit: " + "; ".join(failures))
+
+
+def require_usable_epdg_literal(address: str) -> str:
+    """A user-entered ePDG IP literal is honoured unless it can never be a carrier gateway."""
+    if unusable_epdg_address(address):
+        raise EpdgPlaceholderError(EPDG_UNROUTABLE_MESSAGE)
+    return address
 
 
 def test_udp_proxy(host: str, port: int, timeout: float = 8.0,
@@ -279,14 +335,19 @@ def test_udp_proxy(host: str, port: int, timeout: float = 8.0,
     per_probe = max(2.0, timeout / len(plan))
     deadline = time.monotonic() + timeout
     failures = []
+    unanswered = True
     for index, probe in enumerate(plan):
         if index and time.monotonic() >= deadline:
             break
         try:
             return _udp_probe_once(host, port, probe, per_probe, username, password)
         except (EgressError, OSError, ValueError, struct.error) as exc:
+            unanswered = unanswered and isinstance(exc, UdpProbeUnanswered)
             failures.append(f"{probe[0]}/{probe[1]}: {exc}")
-    raise EgressError("UDP test failed — " + "; ".join(failures))
+    # Only "the relay worked but nobody answered" is the weak, advisory kind of failure. A
+    # refused connection, rejected credentials or a refused ASSOCIATE is a real one.
+    error = UdpProbeUnanswered if unanswered and failures else EgressError
+    raise error("UDP test failed — " + "; ".join(failures))
 
 
 def _free_loopback_port() -> int:
@@ -521,7 +582,7 @@ def test_proxy_profile(profile: dict, timeout: float = 8.0) -> int:
                 _stop_process(xray_process)
                 details = [text for text in (_process_detail(xray_process),
                                              _process_detail(sing_process)) if text]
-                raise EgressError(
+                raise type(exc)(
                     f"{exc}" + (f" — {' ;; '.join(details)}" if details else "")) from exc
         finally:
             _stop_process(sing_process)
@@ -844,5 +905,9 @@ def ensure_line(inst: dict, settings: dict, timeout: float = 18.0) -> dict:
         if last.get("terminal"):
             break
         time.sleep(0.4)
+    if last.get("error_code") == EPDG_PLACEHOLDER:
+        # The host resolved the ePDG to placeholders only and refused to route them. The
+        # exit is fine; the carrier has no public ePDG.
+        raise EpdgPlaceholderError()
     reason = last.get("error") or "country egress route was not ready before engine startup"
     raise EgressError(f"{country.upper()} exit unavailable: {reason}")

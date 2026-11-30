@@ -13,7 +13,8 @@ from __future__ import annotations
 import asyncio
 import socket
 
-from . import engine
+from . import egress, engine
+from .vowifi_support import unusable_epdg_address
 
 LABELS = {
     "STOPPED": "Stopped",
@@ -35,6 +36,9 @@ REASONS = {
     "pin_blocked": "SIM PIN is blocked — PUK required.",
     "epdg_unresolved": "Can't resolve the carrier's VoWiFi (ePDG) address — the carrier may "
                        "not support Wi-Fi Calling, or check DNS / internet connectivity.",
+    # DNS answered, but only with a dummy such as 127.0.0.1 (3HK, issue #277). Never shown as
+    # "ePDG did not answer": the exit is not involved and retrying cannot change the answer.
+    "epdg_placeholder": egress.EPDG_PLACEHOLDER_MESSAGE,
     "tunnel_network": "Can't establish the VoWiFi tunnel — network problem (no response from "
                       "the carrier's ePDG).",
     "tunnel_child_rekey_timeout": "The carrier ePDG did not answer the CHILD_SA rekey; "
@@ -69,12 +73,16 @@ def registration_unanswered(log_tail: str) -> bool:
     return registration_failure_evidence(log_tail)["kind"] == "unanswered"
 
 
-def resolve_epdg(fqdn: str) -> bool:
+def epdg_answer(fqdn: str) -> str:
+    """"ok", "unresolved", or "placeholder" when every answer is loopback/unroutable."""
     try:
-        socket.getaddrinfo(fqdn, None)
-        return True
+        infos = socket.getaddrinfo(fqdn, None)
     except Exception:
-        return False
+        return "unresolved"
+    addresses = {info[4][0] for info in infos}
+    if addresses and all(unusable_epdg_address(address) for address in addresses):
+        return "placeholder"
+    return "ok"
 
 
 def nameservers() -> list[str]:
@@ -96,6 +104,10 @@ def classify_ike(iid: str) -> tuple[str, str]:
     # swu_ike publishes the exact terminal action before its supervisor re-establishes the
     # tunnel. Prefer that machine-readable evidence over generic words in the log tail.
     terminal = str(swu.get("reason_code") or "")
+    if terminal == "epdg_placeholder":
+        # swu_ike refused to send IKE to a loopback/unroutable ePDG (direct mode, where the
+        # engine resolves the name itself). Must win over the generic "timeout" wording.
+        return "epdg_placeholder", REASONS["epdg_placeholder"]
     if terminal == "rekey_timeout":
         return "tunnel_child_rekey_timeout", REASONS["tunnel_child_rekey_timeout"]
     if terminal == "ike_rekey_timeout":
@@ -169,12 +181,18 @@ async def compute(inst: dict, ami_client=None, runtime: dict | None = None) -> d
         # address, not a name. Checking it first used to chart healthy lines as down for a
         # minute whenever the upstream resolver blipped — the ePDG records rotate every ~30s,
         # so they are always a cache miss and always the first names to fail.
-        if not await asyncio.to_thread(resolve_epdg, epdg):
+        answer = await asyncio.to_thread(epdg_answer, epdg)
+        if answer == "unresolved":
             # Which resolvers refused the name is the difference between "DNS was down"
             # and knowing whose DNS was down.
             detail["nameservers"] = nameservers()
             return out("EPDG_UNRESOLVED", "epdg_unresolved")
+        if answer == "placeholder":
+            detail["nameservers"] = nameservers()
+            return out("EPDG_UNRESOLVED", "epdg_placeholder")
         code, _ = await asyncio.to_thread(classify_ike, iid)
+        if code == "epdg_placeholder":
+            return out("EPDG_UNRESOLVED", code)
         r = out("TUNNEL_DOWN", code)
         detail["ike_reason"] = code
         return r

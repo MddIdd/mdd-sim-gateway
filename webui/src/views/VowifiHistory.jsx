@@ -15,6 +15,7 @@ const REASON_LABEL = {
   no_card: 'SIM status unavailable', wrong_card: "Reader holds another line's SIM",
   pin_wrong: 'PIN incorrect', pin_blocked: 'PIN blocked (PUK required)',
   pin_required: 'PIN required', epdg_unresolved: 'ePDG address unresolved',
+  epdg_placeholder: 'Carrier publishes no public ePDG (placeholder DNS)',
   tunnel_network: 'Server ePDG did not answer IKE',
   tunnel_child_rekey_timeout: 'Server ePDG did not answer CHILD_SA rekey',
   tunnel_ike_rekey_timeout: 'Server ePDG did not answer IKE_SA rekey',
@@ -33,6 +34,7 @@ const REASON_LABEL = {
 const reasonLabel = (reason, t) => (reason ? t(REASON_LABEL[reason] || reason) : '—')
 const EVIDENCE_LABEL = {
   client_dns_unresolved: 'Client could not resolve ePDG {peer}; DNS servers: {servers}',
+  server_epdg_placeholder: 'Carrier DNS answered ePDG {peer} with a placeholder address only; this SIM has no public ePDG',
   server_epdg_child_rekey_unanswered: 'Server ePDG {peer} did not answer client CREATE_CHILD_SA after all retries',
   server_epdg_ike_rekey_unanswered: 'Server ePDG {peer} did not answer client IKE_SA rekey after all retries',
   client_rekey_send_failed: 'Client failed to send the IPsec rekey request to ePDG {peer}',

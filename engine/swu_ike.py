@@ -6069,6 +6069,38 @@ class swu():
 #######################################################################################################################
 #######################################################################################################################
 
+def unusable_epdg_address(address):
+    """True for an address no carrier ePDG can have on the public internet.
+
+    Mirrors control/app/vowifi_support.unusable_epdg_address (the engine image cannot import
+    the control plane). Some carriers keep the standard ePDG name but point it at 127.0.0.1
+    to mean "no public ePDG" (3HK, issue #277); sending IKE there only produces retransmits
+    that look like a dead path. Private ranges stay allowed for lab/LAN ePDGs."""
+    try:
+        ip = ipaddress.ip_address(str(address).strip())
+    except ValueError:
+        return True
+    if ip.version == 6 and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return bool(ip.is_loopback or ip.is_unspecified or ip.is_multicast or ip.is_link_local
+                or ip.is_reserved
+                or (ip.version == 4 and ip in ipaddress.ip_network("0.0.0.0/8")))
+
+
+def resolve_epdg_destination(name):
+    """(first usable IPv4, every IPv4 answer). The address is None when DNS answered only
+    with placeholders; resolution errors propagate to the caller."""
+    answers = []
+    for info in socket.getaddrinfo(name, None, socket.AF_INET, socket.SOCK_DGRAM):
+        address = info[4][0]
+        if address not in answers:
+            answers.append(address)
+    for address in answers:
+        if not unusable_epdg_address(address):
+            return address, answers
+    return None, answers
+
+
 def get_default_gateway_linux():
     """Read the default gateway directly from /proc."""
     with open("/proc/net/route") as fh:
@@ -6859,9 +6891,19 @@ def main():
     if (str(options.mcc).zfill(3), str(options.mnc).zfill(3)) == ("515", "066"):
         print("[swu_ike] DITO 515-66: using AES-CBC-128/SHA1/MODP-1024 IKE proposal")
     try:
-        destination_addr = socket.gethostbyname(options.destination_addr)
+        destination_addr, _epdg_answers = resolve_epdg_destination(options.destination_addr)
     except:
         print('Unable to resolve ' + options.destination_addr + '. Exiting.')
+        exit(1)
+    if destination_addr is None:
+        # Direct mode resolves here; behind a country exit the control plane already refused
+        # this before rendering. Either way, never send IKE_SA_INIT into loopback: it can only
+        # time out, and "ePDG did not answer" would blame the network/exit for a carrier fact.
+        swu_log("ePDG %s resolved only to placeholder/unroutable address(es) %s -- the carrier "
+                "publishes no public ePDG for this SIM; not sending IKE (epdg_placeholder)"
+                % (options.destination_addr, ",".join(_epdg_answers) or "-"))
+        swu_write_status("DOWN", reason_code="epdg_placeholder", reason_policy="no_retry",
+                         epdg=options.destination_addr, addresses=_epdg_answers)
         exit(1)
 
     # Bind the smartcard reader to its STABLE physical USB port (USIM_READER_PORT), resolving the

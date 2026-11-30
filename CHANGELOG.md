@@ -4,6 +4,10 @@ All notable changes follow Keep a Changelog and Semantic Versioning.
 
 ## [Unreleased]
 
+## [1.14.4] - 2026-11-30
+
+Stable release. Automatic update targets remain v1.14.3.
+
 ### Added
 
 - Settings → Country proxy routing has a "Background proxy UDP check (DNS/STUN)" switch

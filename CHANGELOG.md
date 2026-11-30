@@ -14,6 +14,12 @@ All notable changes follow Keep a Changelog and Semantic Versioning.
 - The Devices page no longer lets the device list spill over the settings panel when an
   unrecognized USB device is listed. The "Try this device" card now stacks inside the
   device column, and keeps a readable width in the scrolling strip on narrow screens (#278).
+- A carrier whose standard ePDG name resolves only to a placeholder such as `127.0.0.1`
+  (3HK, issue #277) no longer loops on IKE timeouts reported as "the carrier ePDG did not
+  answer". The gateway refuses loopback/unroutable ePDG addresses in both country-exit and
+  direct mode, stops the line with `epdg_placeholder` ("the carrier publishes no public
+  ePDG for this SIM") instead of retrying on a timer, and never counts it against the
+  country exit or switches nodes because of it.
 
 ## [1.14.3] - 2026-11-30
 

@@ -694,6 +694,17 @@ def _start_engine_checked(inst: dict, settings: dict, dev_mounts: bool = False,
         # this container will end up using.
         hub.ok_since.pop(str(inst.get("id") or ""), None)
         return engine.start(inst, settings, dev_mounts=dev_mounts, reason=reason)
+    except egress.EpdgPlaceholderError as exc:
+        # Carrier-side and permanent: not egress_unavailable, so recovery never probes or
+        # fails over the exit for it (see _auto_recover_instance). No container was created,
+        # so without a frozen health entry the line would read as merely "Stopped"; freeze it
+        # with the reason until a person restarts or edits the line (reset_health clears it).
+        h = hub.health_for(str(inst.get("id") or ""))
+        h["frozen_code"] = egress.EPDG_PLACEHOLDER
+        h["frozen_reason"] = str(exc)
+        h["next_retry_at"] = None
+        log.warning("instance %s: not starting VoWiFi: %s", inst.get("id"), exc)
+        raise HTTPException(422, {"code": egress.EPDG_PLACEHOLDER, "message": str(exc)})
     except egress.EgressError as exc:
         raise HTTPException(503, {"code": "egress_unavailable", "message": str(exc)})
 
@@ -1538,6 +1549,8 @@ def _outage_detail(st: dict) -> str:
     if code == "epdg_unresolved":
         return evidence("client_dns_unresolved", peer=fqdn,
                         servers=[str(s) for s in (detail.get("nameservers") or [])])
+    if code == "epdg_placeholder":
+        return evidence("server_epdg_placeholder", peer=fqdn)
     if code == "tunnel_child_rekey_timeout":
         return evidence("server_epdg_child_rekey_unanswered", peer=fqdn)
     if code == "tunnel_ike_rekey_timeout":
@@ -2866,7 +2879,16 @@ async def _auto_recover_instance(iid: str, inst: dict, delay: int):
         h["frozen_reason"] = str(getattr(exc, "detail", exc))
         code = _recovery_failure_code(exc)
         retry_delay = delay
-        if code == "egress_unavailable":
+        if code == egress.EPDG_PLACEHOLDER:
+            # The carrier answered with a placeholder ePDG. Rebuilding on a timer repeats the
+            # same DNS answer, and the exit is not implicated, so neither probe it nor retry:
+            # a person restarting the line (or fixing its ePDG) is the only useful next step.
+            retry_delay = None
+            h["next_retry_at"] = None
+            h["frozen_code"] = code
+            h["frozen_reason"] = str((getattr(exc, "detail", None) or {}).get("message")
+                                     or egress.EPDG_PLACEHOLDER_MESSAGE)
+        elif code == "egress_unavailable":
             try:
                 action = await _judge_failed_start_exit(str(iid), inst)
                 # A user stop/disable while the probe was running owns the recovery state.
@@ -2942,6 +2964,20 @@ def apply_health(iid, inst, st, container_id: str | None = None):
         h["retry_count"] = 0
         st["retry"] = {"count": 0, "max": rmax}
         return st
+    if state == "EPDG_UNRESOLVED" and st.get("reason_code") == egress.EPDG_PLACEHOLDER:
+        # DNS answered, but only with a placeholder (loopback/unroutable) ePDG. That answer
+        # is the carrier's, it repeats on every rebuild, and it says nothing about the exit:
+        # stop without a retry timer and without consulting the failover ledger.
+        h["frozen_code"] = egress.EPDG_PLACEHOLDER
+        h["frozen_reason"] = st.get("reason") or status_mod.REASONS[egress.EPDG_PLACEHOLDER]
+        h["next_retry_at"] = None
+        _record_lifecycle(iid, "recovery_cancelled", egress.EPDG_PLACEHOLDER,
+                          retry_count=h.get("retry_count"), card_present=True)
+        asyncio.create_task(asyncio.to_thread(
+            engine.capture_and_stop, iid, inst, f"health-freeze:{egress.EPDG_PLACEHOLDER}",
+            container_id))
+        asyncio.create_task(hub.drop_ami(str(iid)))
+        return _frozen(h, st, rmax)
     if state == "EPDG_UNRESOLVED":
         support = vowifi_support.for_instance(inst)
         if support["source"] == "carrier_table":

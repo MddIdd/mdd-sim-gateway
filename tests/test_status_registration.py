@@ -20,7 +20,7 @@ class RegistrationStatusTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_ami_registered_avoids_docker_cli(self):
         ami = SimpleNamespace(registration_state=AsyncMock(return_value="Registered"))
-        with self.base, patch.object(status, "resolve_epdg", return_value=True), \
+        with self.base, patch.object(status, "epdg_answer", return_value="ok"), \
                 patch.object(status.engine, "registration_state", return_value="unknown") as cli:
             result = await status.compute(self.inst, ami)
         self.assertEqual(result["state"], "OK")
@@ -29,7 +29,7 @@ class RegistrationStatusTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cli_remains_fallback_while_ami_is_starting(self):
         ami = SimpleNamespace(registration_state=AsyncMock(return_value="unknown"))
-        with self.base, patch.object(status, "resolve_epdg", return_value=True), \
+        with self.base, patch.object(status, "epdg_answer", return_value="ok"), \
                 patch.object(status.engine, "registration_state", return_value="Registered"):
             result = await status.compute(self.inst, ami)
         self.assertEqual(result["state"], "OK")
@@ -95,7 +95,7 @@ class RegistrationStatusTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_resolver_blip_does_not_mark_an_established_tunnel_down(self):
         # An established tunnel talks to an address, not a name. A DNS outage must surface
         # only on lines that actually need a lookup — those still to build their tunnel.
-        with self.base, patch.object(status, "resolve_epdg", return_value=False) as resolver, \
+        with self.base, patch.object(status, "epdg_answer", return_value="unresolved") as resolver, \
                 patch.object(status.engine, "registration_state", return_value="Registered"):
             result = await status.compute(self.inst, None)
         self.assertEqual(result["state"], "OK")
@@ -103,7 +103,7 @@ class RegistrationStatusTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_dns_failure_still_surfaces_while_the_tunnel_is_down(self):
         with self.base, patch.object(status.engine, "tunnel_installed", lambda _iid: False), \
-                patch.object(status, "resolve_epdg", return_value=False):
+                patch.object(status, "epdg_answer", return_value="unresolved"):
             result = await status.compute(self.inst, None)
         self.assertEqual(result["state"], "EPDG_UNRESOLVED")
 

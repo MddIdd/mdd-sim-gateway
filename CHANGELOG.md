@@ -4,6 +4,27 @@ All notable changes follow Keep a Changelog and Semantic Versioning.
 
 ## [Unreleased]
 
+## [1.14.6-rc1] - 2026-12-03
+
+Pre-release candidate for 3HK (454-03) and strict EAP-AKA carrier compatibility (#277).
+Automatic update targets remain v1.14.3.
+
+### Added
+
+- Built-in carrier ePDG mapping for 3 Hong Kong (`454-03` -> `wlan.three.com.hk`) across
+  VoWiFi support assessment, egress resolution, status reporting, and engine rendering,
+  plus an optional per-line **ePDG address** override in the WebUI line settings (#277).
+- RFC 4187 EAP-AKA `AT_CHECKCODE` verification/echo after `AKA-Identity` exchanges,
+  `AT_RESULT_IND` echo with protected `AKA-Notification` (`AT_MAC`) handling, and
+  multi-round `REPEAT_STATE` loops in `swu_ike.py` (#277).
+- Redaction-safe EAP packet summary logging (`code / type / subtype / attribute names`)
+  and local verification of the server's `AT_MAC` on `AKA-Challenge` (#277).
+
+### Fixed
+
+- Plain log redaction no longer blanks the two lines after `received decoded message`,
+  preserving EAP summaries and auth failure reasons in support bundles (#277).
+
 ## [1.14.5] - 2026-11-30
 
 Hotfix for v1.14.4. Automatic update targets remain v1.14.3.

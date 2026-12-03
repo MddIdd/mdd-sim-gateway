@@ -37,11 +37,11 @@ _HEX_BLOB = re.compile(r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{24,}(?![0-9A-Fa-f])")
 _KEY_MATERIAL = re.compile(
     r"(?:\b(?:CK|IK|MK|XKEY|KENCR|KAUT|MSK|EMSK|SKEYSEED|SK_[A-Z_]+|"
     r"NONCE|RAND|AUTN|AUTS|RES)\b\s*(?::|=|\s)\s*(?:0x)?[0-9A-Fa-f]{8,}\b|"
-    r"\bDIFFIE[- ]HELLMAN KEY\b)",
+    r"\bDIFFIE[- ]HELLMAN KEY\b|received decoded message)",
     re.I,
 )
 _MULTILINE_SECRET = re.compile(
-    r"(?:IKEv2 DECRYPTION TABLE|ESP SA INFO|received decoded message|DECRYPTED DATA)", re.I
+    r"(?:IKEv2 DECRYPTION TABLE|ESP SA INFO|DECRYPTED DATA)", re.I
 )
 
 

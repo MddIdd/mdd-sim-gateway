@@ -4357,9 +4357,9 @@ async def api_provision(body: dict):
         # defaults to 'fqdn' (real-UE APN-FQDN form). Normalised in config.render_instance_json.
         "apn": cfg.normalize_apn(body.get("apn", "")),
         "idr_mode": cfg.normalize_idr_mode(body.get("idr_mode", "")),
-        # CFG request address family. Defaults to 'auto' (discovery ladder + carrier DB, seamless);
-        # 'v6' Telus/EE, 'v4' Vodafone UK, 'dual'. Normalised in config.render_instance_json.
         "cp_mode": cfg.normalize_cp_mode(body.get("cp_mode", "")),
+        **({"epdg": cfg.normalize_epdg(body.get("epdg", ""))}
+           if cfg.normalize_epdg(body.get("epdg", "")) else {}),
         # Full Asterisk debug writes SIP identities and authentication headers to the container
         # log. Nothing the control plane does needs it: the line number is read from the
         # identity Asterisk announces for its own registrations.

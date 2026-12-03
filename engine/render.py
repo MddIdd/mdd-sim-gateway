@@ -234,12 +234,25 @@ def sanitize_uri_params(value):
     return ";".join(kept)[:MAX_URI_PARAMS_LEN].rstrip(";")
 
 
+# Mirrors control/app/vowifi_support.CARRIER_EPDG_OVERRIDES (the engine image cannot import
+# control). Carriers whose real ePDG does not live at the standard 3GPP TS 23.003 FQDN.
+CARRIER_EPDG_OVERRIDES = {
+    ("454", "003"): "wlan.three.com.hk",
+}
+
+
+def default_epdg_fqdn(mcc, mnc):
+    mcc3 = str(mcc).zfill(3)
+    mnc3 = str(mnc).zfill(3)
+    return CARRIER_EPDG_OVERRIDES.get((mcc3, mnc3)) or f"epdg.epc.mnc{mnc3}.mcc{mcc3}.pub.3gppnetwork.org"
+
+
 def build_context(cfg):
     mcc = str(cfg["mcc"])
     mnc = str(cfg["mnc"]).zfill(3)
     imsi = str(cfg["imsi"])
     realm = cfg.get("realm") or f"ims.mnc{mnc}.mcc{mcc}.3gppnetwork.org"
-    epdg = cfg.get("epdg") or f"epdg.epc.mnc{mnc}.mcc{mcc}.pub.3gppnetwork.org"
+    epdg = cfg.get("epdg") or default_epdg_fqdn(mcc, mnc)
     nai = f"0{imsi}@nai.epc.mnc{mnc}.mcc{mcc}.3gppnetwork.org"
     # P-CSCF: explicit config wins; else a discovered address exported by entrypoint.
     pcscf = cfg.get("pcscf", "")

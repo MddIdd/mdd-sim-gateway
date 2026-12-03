@@ -627,6 +627,21 @@ class OperationsTests(unittest.TestCase):
         self.assertEqual(lines[:3], ["<redacted cryptographic material>"] * 3)
         self.assertEqual(lines[3], "tunnel CONNECTED")
 
+    def test_received_decoded_message_does_not_blank_following_eap_summary_lines(self):
+        redacted = operations.redact_log(
+            "sending IKE_AUTH (1)\n"
+            "received decoded message\n"
+            "[swu_ike] received EAP: code=1(Request) id=2 type=23(EAP-AKA) subtype=1(AKA-Challenge) attrs=[AT_RAND, AT_AUTN, AT_CHECKCODE(len=20), AT_MAC]\n"
+            "received IKE_AUTH (1)\n"
+            "OTHER_ERROR : EAP FAILURE\n"
+        ).splitlines()
+        self.assertEqual(redacted[0], "sending IKE_AUTH (1)")
+        self.assertEqual(redacted[1], "<redacted cryptographic material>")
+        self.assertIn("received EAP:", redacted[2])
+        self.assertIn("AT_CHECKCODE(len=20)", redacted[2])
+        self.assertEqual(redacted[3], "received IKE_AUTH (1)")
+        self.assertEqual(redacted[4], "OTHER_ERROR : EAP FAILURE")
+
     def test_sensitive_config_files_are_owner_only(self):
         with tempfile.TemporaryDirectory() as temp, \
                 patch.object(config, "DATA_DIR", temp), \

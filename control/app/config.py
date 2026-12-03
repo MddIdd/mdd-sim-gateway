@@ -872,6 +872,12 @@ def _upsert_instance_locked(inst: dict, unique_name: bool = False) -> dict:
         if existing.get("pin"):
             inst["pin"] = existing["pin"]
     merged = {**existing, **inst}
+    if "epdg" in merged:
+        epdg_val = normalize_epdg(merged.get("epdg"))
+        if epdg_val:
+            merged["epdg"] = epdg_val
+        else:
+            merged.pop("epdg", None)
     # Self-heal documents polluted by an older release. The restart diff also ignores these
     # keys, so this cleanup remains metadata-only when the operator merely renames a line.
     for key in RUNTIME_ONLY_INSTANCE_FIELDS:
@@ -1047,6 +1053,18 @@ def _clamp_rekey(v, default: int = 30) -> int:
     if m <= 0:
         return 0
     return max(1, min(1440, m))
+
+
+_EPDG_HOST = re.compile(r"^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$")
+
+
+def normalize_epdg(epdg: str) -> str:
+    """Optional per-line ePDG hostname or IPv4 override. Blank means automatic derivation
+    (carrier override table, then standard 3GPP epdg.epc.mnc<MNC>.mcc<MCC>.pub.3gppnetwork.org)."""
+    host = str(epdg or "").strip().lower().rstrip(".")
+    if not host or len(host) > 253 or ".." in host:
+        return ""
+    return host if _EPDG_HOST.fullmatch(host) else ""
 
 
 def normalize_apn(apn: str) -> str:
@@ -1280,7 +1298,7 @@ def _render_instance_json(inst: dict, settings: dict) -> dict:
         # Usually blank so the Engine derives the carrier ePDG hostname.  In an
         # isolated country-egress run Control resolves that hostname first and
         # writes the one-run IPv4 peer here because the Engine has no public DNS.
-        "epdg": inst.get("epdg", ""),
+        "epdg": normalize_epdg(inst.get("epdg", "")),
         "ami_user": inst.get("ami_user", "vowifi"),
         "ami_secret": ami_secret,
         "manager_url": _engine_manager_url(settings),

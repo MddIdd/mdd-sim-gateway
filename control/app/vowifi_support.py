@@ -75,9 +75,22 @@ def unusable_epdg_address(address) -> bool:
                 or ip.is_reserved or (ip.version == 4 and ip in _THIS_NETWORK))
 
 
+# Carriers whose real ePDG does not live at the standard 3GPP TS 23.003 FQDN
+# (for example 3HK points epdg.epc.mnc003.mcc454.pub.3gppnetwork.org at 127.0.0.1
+# while serving VoWiFi on wlan.three.com.hk; issue #277). Keep in sync with
+# engine/render.py CARRIER_EPDG_OVERRIDES.
+CARRIER_EPDG_OVERRIDES = {
+    ("454", "003"): "wlan.three.com.hk",
+}
+
+
 def epdg_fqdn(mcc: str, mnc: str) -> str:
-    return (f"epdg.epc.mnc{str(mnc).zfill(3)}.mcc{str(mcc).zfill(3)}"
-            ".pub.3gppnetwork.org")
+    mcc3 = str(mcc).zfill(3)
+    mnc3 = str(mnc).zfill(3)
+    override = CARRIER_EPDG_OVERRIDES.get((mcc3, mnc3))
+    if override:
+        return override
+    return f"epdg.epc.mnc{mnc3}.mcc{mcc3}.pub.3gppnetwork.org"
 
 
 def lookup(fqdn: str) -> str:

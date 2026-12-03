@@ -234,11 +234,39 @@ def sanitize_uri_params(value):
     return ";".join(kept)[:MAX_URI_PARAMS_LEN].rstrip(";")
 
 
-# Mirrors control/app/vowifi_support.CARRIER_EPDG_OVERRIDES (the engine image cannot import
-# control). Carriers whose real ePDG does not live at the standard 3GPP TS 23.003 FQDN.
-CARRIER_EPDG_OVERRIDES = {
+# Fallback map for hand-authored standalone instance.json files lacking an explicit
+# "epdg". In normal deployments Control populates "epdg" from
+# control/app/data/carrier_profiles.json; when running from a repo checkout we load
+# that same JSON directly so there is one source of truth.
+_FALLBACK_CARRIER_EPDG_OVERRIDES = {
     ("454", "003"): "wlan.three.com.hk",
 }
+
+
+def _load_carrier_epdg_overrides():
+    profiles_path = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        "..", "control", "app", "data", "carrier_profiles.json",
+    )
+    if not os.path.isfile(profiles_path):
+        return dict(_FALLBACK_CARRIER_EPDG_OVERRIDES)
+    try:
+        with open(profiles_path, encoding="utf-8") as handle:
+            raw = json.load(handle)
+        out = {}
+        for key, entry in (raw.get("profiles") or {}).items():
+            if not isinstance(key, str) or "-" not in key or not isinstance(entry, dict):
+                continue
+            epdg = str(entry.get("epdg") or "").strip().lower().rstrip(".")
+            if epdg:
+                mcc, mnc = key.split("-", 1)
+                out[(mcc.zfill(3), mnc.zfill(3))] = epdg
+        return out
+    except Exception:
+        return dict(_FALLBACK_CARRIER_EPDG_OVERRIDES)
+
+
+CARRIER_EPDG_OVERRIDES = _load_carrier_epdg_overrides()
 
 
 def default_epdg_fqdn(mcc, mnc):

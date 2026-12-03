@@ -18,6 +18,8 @@ import socket
 import threading
 import time
 
+from . import carrier_profiles
+
 SUPPORTED = "supported"
 UNKNOWN = "unknown"
 UNSUPPORTED = "unsupported"
@@ -76,18 +78,14 @@ def unusable_epdg_address(address) -> bool:
 
 
 # Carriers whose real ePDG does not live at the standard 3GPP TS 23.003 FQDN
-# (for example 3HK points epdg.epc.mnc003.mcc454.pub.3gppnetwork.org at 127.0.0.1
-# while serving VoWiFi on wlan.three.com.hk; issue #277). Keep in sync with
-# engine/render.py CARRIER_EPDG_OVERRIDES.
-CARRIER_EPDG_OVERRIDES = {
-    ("454", "003"): "wlan.three.com.hk",
-}
+# (loaded from control/app/data/carrier_profiles.json).
+CARRIER_EPDG_OVERRIDES = carrier_profiles.epdg_overrides()
 
 
 def epdg_fqdn(mcc: str, mnc: str) -> str:
     mcc3 = str(mcc).zfill(3)
     mnc3 = str(mnc).zfill(3)
-    override = CARRIER_EPDG_OVERRIDES.get((mcc3, mnc3))
+    override = CARRIER_EPDG_OVERRIDES.get((mcc3, mnc3)) or carrier_profiles.epdg_override(mcc3, mnc3)
     if override:
         return override
     return f"epdg.epc.mnc{mnc3}.mcc{mcc3}.pub.3gppnetwork.org"

@@ -1,0 +1,48 @@
+{
+  "version": 1,
+  "description": "Empirically verified per-carrier VoWiFi/IMS protocol defaults keyed by canonical MCC3-MNC3. Explicit per-line settings always override these defaults.",
+  "profiles": {
+    "234-010": {
+      "name": "O2 UK",
+      "pani_country": "GB",
+      "access_type": "wlan1",
+      "user_eq_phone": true,
+      "invite_uri_params_enable": true,
+      "invite_uri_params": "user=phone",
+      "notes": "O2 UK and MVNOs such as giffgaff: originating voice calls require ;user=phone (TAS answers 487 without it) and UK WLAN PANI + access_type=wlan1."
+    },
+    "234-015": {
+      "name": "Vodafone UK",
+      "cp_mode": "dual",
+      "notes": "IPv4 IMS PDN; v6-only CP request is rejected with private Notify 16375."
+    },
+    "234-030": {
+      "name": "EE (UK)",
+      "cp_mode": "v6",
+      "notes": "IPv6 IMS PDN."
+    },
+    "234-033": {
+      "name": "EE / CTExcel (UK)",
+      "cp_mode": "v6",
+      "notes": "IPv6 IMS PDN."
+    },
+    "302-220": {
+      "name": "Telus (Canada)",
+      "cp_mode": "v6",
+      "notes": "IPv6 IMS PDN; v4/dual returns no P-CSCF."
+    },
+    "310-240": {
+      "name": "T-Mobile US",
+      "invite_uri_params_enable": true,
+      "invite_uri_params": "user=phone",
+      "notes": "Issue #114: MGCF answers 500 CC_IMS_TRY_NEXT_MGCF_FAIL on US originating INVITEs without ;user=phone; SMS MESSAGE stays unchanged."
+    },
+    "454-003": {
+      "name": "3 Hong Kong (3HK)",
+      "epdg": "wlan.three.com.hk",
+      "cp_mode": "dual",
+      "pani_country": "HK",
+      "notes": "Issue #277: standard 3GPP ePDG FQDN points to 127.0.0.1; IPv4 IMS PDN rejects v6-only CP with EAP FAILURE; IMS REGISTER requires PANI with unicast i-wlan-node-id and country=HK."
+    }
+  }
+}

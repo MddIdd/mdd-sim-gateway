@@ -3,12 +3,14 @@ import ast
 from binascii import hexlify, unhexlify
 import hashlib
 import hmac as _stdlib_hmac
+import random
 import struct
 import types
 import unittest
 from pathlib import Path
 
 from cryptography.hazmat.primitives import hashes, hmac as crypto_hmac
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 
 SOURCE = Path(__file__).resolve().parent.parent / "engine" / "swu_ike.py"
@@ -21,6 +23,7 @@ WANTED_FUNCS = {
     "verify_eap_aka_checkcode",
     "build_eap_aka_challenge_response",
     "build_eap_aka_notification_response",
+    "build_eap_aka_client_error",
 }
 WANTED_CONSTS = {
     "EAP_REQUEST",
@@ -32,6 +35,7 @@ WANTED_CONSTS = {
     "AKA_Challenge",
     "AKA_Identity",
     "AKA_Notification",
+    "AKA_Client_Error",
     "AT_RAND",
     "AT_AUTN",
     "AT_RES",
@@ -41,6 +45,7 @@ WANTED_CONSTS = {
     "AT_ANY_ID_REQ",
     "AT_IDENTITY",
     "AT_FULLAUTH_ID_REQ",
+    "AT_CLIENT_ERROR_CODE",
     "AT_CHECKCODE",
     "AT_RESULT_IND",
     "_EAP_CODE_NAMES",
@@ -188,6 +193,9 @@ class StateMachineWiringTests(unittest.TestCase):
 
 def _load_state_machine():
     wanted_methods = {
+        "_send_eap_client_error_and_abort",
+        "_prepare_aka_challenge_response",
+        "_handle_aka_notification",
         "state_2",
         "state_3",
         "decode_payload_type_eap",
@@ -196,6 +204,8 @@ def _load_state_machine():
         "encode_payload_type_eap",
         "get_eap_aka_attribute_value",
         "eap_keys_calculation",
+        "eap_keys_calculation_fast_reauth",
+        "return_random_bytes",
     }
     wanted_top = WANTED_FUNCS | {"build_eap_identity_response", "sha1_dss", "fromHex", "toHex"}
     ns = {
@@ -203,9 +213,13 @@ def _load_state_machine():
         "hashlib": hashlib,
         "hexlify": hexlify,
         "unhexlify": unhexlify,
+        "random": random,
         "_stdlib_hmac": _stdlib_hmac,
         "hashes": hashes,
         "hmac": crypto_hmac,
+        "Cipher": Cipher,
+        "algorithms": algorithms,
+        "modes": modes,
     }
     for node in TREE.body:
         if isinstance(node, ast.Assign):
@@ -237,6 +251,46 @@ def _sign_server_aka(code, identifier, subtype, attrs_without_mac, k_aut):
     pkt = _make_aka_packet(code, identifier, subtype, attrs)
     mac = _stdlib_hmac.new(k_aut, pkt, hashlib.sha1).digest()[:16]
     return pkt[:-16] + mac
+
+
+def _make_server_reauth(
+    identifier,
+    k_encr,
+    k_aut,
+    counter,
+    nonce_s,
+    iv=None,
+    mac_key=None,
+    next_reauth_id=None,
+    checkcode=None,
+):
+    iv = iv if iv is not None else b"\x5a" * 16
+    inner_parts = [
+        bytes([19, 1]) + struct.pack("!H", counter),
+        bytes([21, 5, 0, 0]) + nonce_s,
+    ]
+    if next_reauth_id is not None:
+        id_bytes = next_reauth_id.encode("utf-8")
+        full_len = 4 + len(id_bytes)
+        pad = (4 - (full_len % 4)) % 4
+        at_len = (full_len + pad) // 4
+        inner_parts.append(
+            bytes([133, at_len]) + struct.pack("!H", len(id_bytes)) + id_bytes + (b"\x00" * pad)
+        )
+    inner = b"".join(inner_parts)
+    rem = len(inner) % 16
+    if rem != 0:
+        pad_total = 16 - rem
+        inner += bytes([6, pad_total // 4]) + b"\x00" * (pad_total - 2)
+    enc = Cipher(algorithms.AES(k_encr), modes.CBC(iv)).encryptor()
+    encr_data = enc.update(inner) + enc.finalize()
+    attrs = (
+        bytes([129, 5, 0, 0]) + iv
+        + bytes([130, 1 + len(encr_data) // 4, 0, 0]) + encr_data
+    )
+    if checkcode is not None:
+        attrs += FUNCS["encode_eap_aka_checkcode_attr"](checkcode)
+    return _sign_server_aka(1, identifier, 13, attrs, mac_key if mac_key is not None else k_aut)
 
 
 class EapAkaStateMachineEndToEndTests(unittest.TestCase):
@@ -277,9 +331,17 @@ class EapAkaStateMachineEndToEndTests(unittest.TestCase):
         h.device_identity_requested = False
         h.device_identity_type = None
         h.next_reauth_id = None
+        h.current_counter = None
+        h.KENCR = b""
+        h.KAUT = b""
+        h.MK = b""
         h._last_raw_eap = b""
         h._aka_identity_packets = []
+        h._aka_identity_ids = set()
+        h._aka_authenticated = False
         h._protected_success_expected = False
+        h._protected_success_received = False
+        h._aka_notification_failed = False
         h.eap_payload_response = b""
         h.negotiated_prf = SM_NS["PRF_HMAC_SHA2_256"]
         h.prf_function = {SM_NS["PRF_HMAC_SHA2_256"]: hashes.SHA256()}
@@ -371,7 +433,7 @@ class EapAkaStateMachineEndToEndTests(unittest.TestCase):
         self.assertEqual(h.state_3(), (SM_NS["OK"], ""))
         self.assertEqual(len(h.AUTH_payload), 32)
         self.assertTrue(any("server_mac=True server_checkcode=ok echo_checkcode=True echo_result_ind=True" in m for m in logs))
-        self.assertTrue(any("EAP AKA-Notification: code=32768 success=True protected=True server_mac=True" in m for m in logs))
+        self.assertTrue(any("EAP AKA-Notification (state_3): code=32768 success=True protected=True server_mac=True" in m for m in logs))
 
     def test_bare_rfc3748_identity_does_not_pollute_checkcode_packets(self):
         rand = b"\x12" * 16
@@ -433,7 +495,7 @@ class EapAkaStateMachineEndToEndTests(unittest.TestCase):
         self.assertEqual(h.state_2(retry=True), (SM_NS["OK"], ""))
         self.assertEqual(h.state_3(), (SM_NS["OK"], ""))
 
-    def test_mismatched_server_mac_and_eap_failure_are_logged_cleanly(self):
+    def test_mismatched_server_mac_sends_client_error_without_res_or_auth(self):
         rand = b"\x14" * 16
         autn = b"\x25" * 16
         step = {"n": 0}
@@ -442,17 +504,419 @@ class EapAkaStateMachineEndToEndTests(unittest.TestCase):
             step["n"] += 1
             if step["n"] == 1:
                 attrs = bytes([1, 5, 0, 0]) + rand + bytes([2, 5, 0, 0]) + autn
-                return _sign_server_aka(1, 1, 1, attrs, b"\x99" * 16)
-            return bytes([4, 1, 0, 4])
+                return _sign_server_aka(1, 5, 1, attrs, b"\x99" * 16)
+            return bytes([4, 5, 0, 4])
 
         h, k_aut, sent_eap, logs = self._make_harness(responder)
-        self.assertEqual(h.state_2(retry=False), (SM_NS["OK"], ""))
-        self.assertEqual(h.state_3(), (SM_NS["OTHER_ERROR"], "EAP FAILURE"))
-        self.assertTrue(any("server_mac=False" in m for m in logs))
-        self.assertTrue(any("received EAP: code=4(Failure)" in m for m in logs))
+        self.assertEqual(h.state_2(retry=False), (SM_NS["OTHER_ERROR"], "EAP CHALLENGE MAC INVALID"))
+        self.assertEqual(len(sent_eap), 1)
+        self.assertEqual(sent_eap[0], FUNCS["build_eap_aka_client_error"](5, 0))
+        self.assertNotIn("AT_RES", FUNCS["format_eap_summary"](sent_eap[0]))
+        self.assertNotIn(bytes.fromhex(self.RES_HEX), sent_eap[0])
+        self.assertFalse(h._aka_authenticated)
+        self.assertEqual(h.AUTH_payload, b"")
         joined = "\n".join(logs)
+        self.assertIn("server_mac=False", joined)
         self.assertNotIn(self.IMSI, joined)
         self.assertNotIn(self.RES_HEX, joined)
+
+    def test_checkcode_mismatch_rejects_with_client_error_while_absent_checkcode_succeeds(self):
+        rand = b"\x15" * 16
+        autn = b"\x26" * 16
+        id_req = _make_aka_packet(1, 1, 5, bytes([10, 1, 0, 0]))
+
+        # Case A: server sends AT_CHECKCODE with wrong digest -> must send AKA-Client-Error(0), no RES, no AUTH
+        step_a = {"n": 0}
+
+        def responder_bad_cc(kind, eap_bytes):
+            step_a["n"] += 1
+            if step_a["n"] == 1:
+                return id_req
+            if step_a["n"] == 2:
+                attrs = (
+                    bytes([1, 5, 0, 0]) + rand
+                    + bytes([2, 5, 0, 0]) + autn
+                    + bytes([134, 6, 0, 0]) + (b"\xaa" * 20)
+                )
+                return _sign_server_aka(1, 2, 1, attrs, k_aut_a)
+            return bytes([4, 2, 0, 4])
+
+        ha, k_aut_a, sent_a, _ = self._make_harness(responder_bad_cc)
+        self.assertEqual(ha.state_2(retry=False), (SM_NS["REPEAT_STATE"], "EAP IDENTITY REQUESTED"))
+        self.assertEqual(ha.state_2(retry=True), (SM_NS["OTHER_ERROR"], "EAP CHALLENGE CHECKCODE MISMATCH"))
+        self.assertEqual(sent_a[-1], FUNCS["build_eap_aka_client_error"](2, 0))
+        self.assertNotIn("AT_RES", FUNCS["format_eap_summary"](sent_a[-1]))
+        self.assertEqual(ha.AUTH_payload, b"")
+
+        # Case B: server omits AT_CHECKCODE after AKA-Identity -> allowed per RFC 4187 §10.13
+        step_b = {"n": 0}
+
+        def responder_no_cc(kind, eap_bytes):
+            step_b["n"] += 1
+            if step_b["n"] == 1:
+                return id_req
+            if step_b["n"] == 2:
+                attrs = bytes([1, 5, 0, 0]) + rand + bytes([2, 5, 0, 0]) + autn
+                return _sign_server_aka(1, 2, 1, attrs, k_aut_b)
+            self.assertIn("AT_RES", FUNCS["format_eap_summary"](eap_bytes))
+            self.assertNotIn("AT_CHECKCODE", FUNCS["format_eap_summary"](eap_bytes))
+            return bytes([3, 2, 0, 4])
+
+        hb, k_aut_b, _, logs_b = self._make_harness(responder_no_cc)
+        self.assertEqual(hb.state_2(retry=False), (SM_NS["REPEAT_STATE"], "EAP IDENTITY REQUESTED"))
+        self.assertEqual(hb.state_2(retry=True), (SM_NS["OK"], ""))
+        self.assertEqual(hb.state_3(), (SM_NS["OK"], ""))
+        self.assertEqual(len(hb.AUTH_payload), 32)
+        self.assertTrue(any("server_checkcode=absent echo_checkcode=False" in m for m in logs_b))
+
+    def test_result_ind_negotiated_rejects_plain_eap_success_without_protected_notification(self):
+        rand = b"\x16" * 16
+        autn = b"\x27" * 16
+        step = {"n": 0}
+
+        def responder(kind, eap_bytes):
+            step["n"] += 1
+            if step["n"] == 1:
+                attrs = bytes([1, 5, 0, 0]) + rand + bytes([2, 5, 0, 0]) + autn + bytes([135, 1, 0, 0])
+                return _sign_server_aka(1, 1, 1, attrs, k_aut)
+            # Server skips protected AKA-Notification(32768) and sends plain EAP-Success
+            return bytes([3, 1, 0, 4])
+
+        h, k_aut, _, _ = self._make_harness(responder)
+        self.assertEqual(h.state_2(retry=False), (SM_NS["OK"], ""))
+        self.assertEqual(h.state_3(), (SM_NS["OTHER_ERROR"], "EAP SUCCESS WITHOUT PROTECTED NOTIFICATION"))
+        self.assertEqual(h.AUTH_payload, b"")
+
+    def test_protected_notification_with_bad_mac_sends_client_error_and_blocks_auth(self):
+        rand = b"\x17" * 16
+        autn = b"\x28" * 16
+        step = {"n": 0}
+
+        def responder(kind, eap_bytes):
+            step["n"] += 1
+            if step["n"] == 1:
+                attrs = bytes([1, 5, 0, 0]) + rand + bytes([2, 5, 0, 0]) + autn + bytes([135, 1, 0, 0])
+                return _sign_server_aka(1, 1, 1, attrs, k_aut)
+            if step["n"] == 2:
+                notif_attrs = bytes([12, 1]) + struct.pack("!H", 32768)
+                return _sign_server_aka(1, 2, 12, notif_attrs, b"\x77" * 16)
+            return bytes([4, 2, 0, 4])
+
+        h, k_aut, sent_eap, _ = self._make_harness(responder)
+        self.assertEqual(h.state_2(retry=False), (SM_NS["OK"], ""))
+        self.assertEqual(h.state_3(), (SM_NS["OTHER_ERROR"], "EAP NOTIFICATION MAC INVALID"))
+        self.assertEqual(sent_eap[-1], FUNCS["build_eap_aka_client_error"](2, 0))
+        self.assertFalse(h._protected_success_received)
+        self.assertEqual(h.AUTH_payload, b"")
+
+    def test_state_2_and_state_3_share_notification_phase_and_integrity_rules(self):
+        # Pre-challenge protected notification in state_2 must be rejected with AKA-Client-Error(0)
+        step = {"n": 0}
+
+        def responder_early_protected(kind, eap_bytes):
+            step["n"] += 1
+            if step["n"] == 1:
+                notif_attrs = bytes([12, 1]) + struct.pack("!H", 32768)
+                return _sign_server_aka(1, 4, 12, notif_attrs, b"\x55" * 16)
+            return bytes([4, 4, 0, 4])
+
+        h1, _, sent_1, _ = self._make_harness(responder_early_protected)
+        self.assertEqual(h1.state_2(retry=False), (SM_NS["OTHER_ERROR"], "EAP NOTIFICATION UNEXPECTED PROTECTED"))
+        self.assertEqual(sent_1[-1], FUNCS["build_eap_aka_client_error"](4, 0))
+        self.assertEqual(h1.AUTH_payload, b"")
+
+        # Unprotected pre-challenge failure notification (P=1, S=0, 16384):
+        # production start_ike loops back into state_2(retry=True).
+        # 1) Server follows with EAP-Failure -> cleanly terminates with OTHER_ERROR.
+        step2a = {"n": 0}
+
+        def responder_pre_fail_eap_failure(kind, eap_bytes):
+            step2a["n"] += 1
+            if step2a["n"] == 1:
+                return _make_aka_packet(1, 6, 12, bytes([12, 1]) + struct.pack("!H", 16384))
+            self.assertEqual(eap_bytes, bytes([2, 6, 0, 8, 23, 12, 0, 0]))
+            return bytes([4, 6, 0, 4])
+
+        h2a, _, _, _ = self._make_harness(responder_pre_fail_eap_failure)
+        self.assertEqual(h2a.state_2(retry=False), (SM_NS["REPEAT_STATE"], "AKA_Notification(16384)"))
+        self.assertTrue(h2a._aka_notification_failed)
+        self.assertEqual(h2a.state_2(retry=True), (SM_NS["OTHER_ERROR"], "EAP FAILURE"))
+        self.assertEqual(h2a.AUTH_payload, b"")
+
+        # 2) Server illegally tries to continue with AKA-Challenge after failure notification ->
+        # state_2(retry=True) MUST reject without sending AT_RES or clearing failure state.
+        step2b = {"n": 0}
+
+        def responder_pre_fail_then_challenge(kind, eap_bytes):
+            step2b["n"] += 1
+            if step2b["n"] == 1:
+                return _make_aka_packet(1, 6, 12, bytes([12, 1]) + struct.pack("!H", 16384))
+            attrs = bytes([1, 5, 0, 0]) + (b"\x19" * 16) + bytes([2, 5, 0, 0]) + (b"\x2a" * 16)
+            return _sign_server_aka(1, 7, 1, attrs, k_aut_2b)
+
+        h2b, k_aut_2b, sent_2b, _ = self._make_harness(responder_pre_fail_then_challenge)
+        self.assertEqual(h2b.state_2(retry=False), (SM_NS["REPEAT_STATE"], "AKA_Notification(16384)"))
+        self.assertEqual(h2b.state_2(retry=True), (SM_NS["OTHER_ERROR"], "EAP MESSAGE AFTER FAILURE NOTIFICATION"))
+        self.assertTrue(h2b._aka_notification_failed)
+        self.assertFalse(h2b._aka_authenticated)
+        self.assertEqual(len(sent_2b), 1)  # only the 8B notification response was sent, never AT_RES
+        self.assertEqual(h2b.AUTH_payload, b"")
+
+        # Protected success notification when AT_RESULT_IND was NOT negotiated must be rejected
+        rand = b"\x18" * 16
+        autn = b"\x29" * 16
+        step3 = {"n": 0}
+
+        def responder_unsolicited_success_notif(kind, eap_bytes):
+            step3["n"] += 1
+            if step3["n"] == 1:
+                attrs = bytes([1, 5, 0, 0]) + rand + bytes([2, 5, 0, 0]) + autn
+                return _sign_server_aka(1, 1, 1, attrs, k_aut_3)
+            if step3["n"] == 2:
+                notif_attrs = bytes([12, 1]) + struct.pack("!H", 32768)
+                return _sign_server_aka(1, 2, 12, notif_attrs, k_aut_3)
+            return bytes([4, 2, 0, 4])
+
+        h3, k_aut_3, sent_3, _ = self._make_harness(responder_unsolicited_success_notif)
+        self.assertEqual(h3.state_2(retry=False), (SM_NS["OK"], ""))
+        self.assertEqual(h3.state_3(), (SM_NS["OTHER_ERROR"], "EAP NOTIFICATION INVALID SUCCESS"))
+        self.assertEqual(sent_3[-1], FUNCS["build_eap_aka_client_error"](2, 0))
+        self.assertEqual(h3.AUTH_payload, b"")
+
+    def test_post_auth_unprotected_p1_notification_is_rejected_with_client_error(self):
+        rand = b"\x1a" * 16
+        autn = b"\x2b" * 16
+        step = {"n": 0}
+
+        def responder(kind, eap_bytes):
+            step["n"] += 1
+            if step["n"] == 1:
+                attrs = bytes([1, 5, 0, 0]) + rand + bytes([2, 5, 0, 0]) + autn
+                return _sign_server_aka(1, 1, 1, attrs, k_aut)
+            if step["n"] == 2:
+                # RFC 4187 §6.1 / §10.19: P=1 (16384) is forbidden after AKA authentication
+                return _make_aka_packet(1, 2, 12, bytes([12, 1]) + struct.pack("!H", 16384))
+            return bytes([4, 2, 0, 4])
+
+        h, k_aut, sent_eap, _ = self._make_harness(responder)
+        self.assertEqual(h.state_2(retry=False), (SM_NS["OK"], ""))
+        self.assertEqual(h.state_3(), (SM_NS["OTHER_ERROR"], "EAP NOTIFICATION UNPROTECTED AFTER AUTH"))
+        self.assertEqual(sent_eap[-1], FUNCS["build_eap_aka_client_error"](2, 0))
+        self.assertEqual(h.AUTH_payload, b"")
+
+    def test_state_3_unhandled_aka_subtype_never_returns_ok(self):
+        rand = b"\x1b" * 16
+        autn = b"\x2c" * 16
+        for bad_subtype in (5, 99):
+            step = {"n": 0}
+
+            def responder(kind, eap_bytes, subtype=bad_subtype):
+                step["n"] += 1
+                if step["n"] == 1:
+                    attrs = bytes([1, 5, 0, 0]) + rand + bytes([2, 5, 0, 0]) + autn
+                    return _sign_server_aka(1, 1, 1, attrs, k_aut)
+                return _make_aka_packet(1, 2, subtype, bytes([10, 1, 0, 0]))
+
+            h, k_aut, _, _ = self._make_harness(responder)
+            self.assertEqual(h.state_2(retry=False), (SM_NS["OK"], ""))
+            rc, msg = h.state_3()
+            self.assertEqual(rc, SM_NS["MANDATORY_INFORMATION_MISSING"])
+            self.assertIn("UNHANDLED EAP PAYLOAD", msg)
+            self.assertEqual(h.AUTH_payload, b"")
+
+    def test_fast_reauth_mac_verification_and_counter_too_small_handling(self):
+        nonce_s = b"\x77" * 16
+
+        # Case A: Bad AT_MAC on AKA-Reauthentication -> sends AKA-Client-Error(0), never authenticates
+        step_a = {"n": 0}
+
+        def responder_bad_mac(kind, eap_bytes):
+            step_a["n"] += 1
+            if step_a["n"] == 1:
+                return _make_server_reauth(
+                    3, k_encr_a, k_aut_a, counter=2, nonce_s=nonce_s, mac_key=b"\x88" * 16
+                )
+            return bytes([4, 3, 0, 4])
+
+        ha, k_aut_a, sent_a, _ = self._make_harness(responder_bad_mac)
+        k_encr_a, _, _, _, mk_a = ha.eap_keys_calculation(
+            bytes.fromhex(self.CK_HEX), bytes.fromhex(self.IK_HEX)
+        )
+        ha.KENCR, ha.KAUT, ha.MK = k_encr_a, k_aut_a, mk_a
+        self.assertEqual(ha.state_2(retry=False), (SM_NS["OTHER_ERROR"], "EAP REAUTH MAC INVALID"))
+        self.assertEqual(sent_a[-1], FUNCS["build_eap_aka_client_error"](3, 0))
+        self.assertFalse(ha._aka_authenticated)
+        self.assertEqual(ha.AUTH_payload, b"")
+
+        # Case B: Valid AT_MAC, COUNTER <= current_counter with new AT_NEXT_REAUTH_ID ->
+        # sends AT_COUNTER_TOO_SMALL, stays unauthenticated, and MUST NOT overwrite
+        # next_reauth_id, current_counter, or session keys (RFC 4187 §5.5).
+        step_b = {"n": 0}
+
+        def responder_counter_small(kind, eap_bytes):
+            step_b["n"] += 1
+            if step_b["n"] == 1:
+                return _make_server_reauth(
+                    4,
+                    k_encr_b,
+                    k_aut_b,
+                    counter=5,
+                    nonce_s=nonce_s,
+                    next_reauth_id="4reauth-new@nai.epc.mnc003.mcc454.3gppnetwork.org",
+                )
+            # Server illegally sends EAP-Success despite AT_COUNTER_TOO_SMALL
+            return bytes([3, 4, 0, 4])
+
+        hb, k_aut_b, _, _ = self._make_harness(responder_counter_small)
+        k_encr_b, _, msk_b, emsk_b, mk_b = hb.eap_keys_calculation(
+            bytes.fromhex(self.CK_HEX), bytes.fromhex(self.IK_HEX)
+        )
+        hb.KENCR, hb.KAUT, hb.MSK, hb.EMSK, hb.MK = k_encr_b, k_aut_b, msk_b, emsk_b, mk_b
+        hb.XKEY = b"\xaa" * 20
+        hb.current_counter = 5
+        hb.next_reauth_id = "4reauth-old@nai.epc.mnc003.mcc454.3gppnetwork.org"
+        self.assertEqual(hb.state_2(retry=False), (SM_NS["OK"], ""))
+        self.assertFalse(hb._aka_authenticated)
+        self.assertEqual(hb.current_counter, 5)
+        self.assertEqual(hb.next_reauth_id, "4reauth-old@nai.epc.mnc003.mcc454.3gppnetwork.org")
+        self.assertEqual(hb.MSK, msk_b)
+        self.assertEqual(hb.EMSK, emsk_b)
+        self.assertEqual(hb.XKEY, b"\xaa" * 20)
+        self.assertEqual(hb.state_3(), (SM_NS["OTHER_ERROR"], "EAP SUCCESS BEFORE AKA AUTH"))
+        self.assertEqual(hb.AUTH_payload, b"")
+
+        # Case B2: First fast re-authentication (current_counter is None) with COUNTER=0
+        # MUST be rejected as AT_COUNTER_TOO_SMALL per RFC 4187 §5.1 (first counter >= 1).
+        step_b2 = {"n": 0}
+
+        def responder_counter_zero(kind, eap_bytes):
+            step_b2["n"] += 1
+            if step_b2["n"] == 1:
+                return _make_server_reauth(
+                    6,
+                    k_encr_b2,
+                    k_aut_b2,
+                    counter=0,
+                    nonce_s=nonce_s,
+                    next_reauth_id="4reauth-zero@nai.epc.mnc003.mcc454.3gppnetwork.org",
+                )
+            return bytes([3, 6, 0, 4])
+
+        hb2, k_aut_b2, _, _ = self._make_harness(responder_counter_zero)
+        k_encr_b2, _, msk_b2, emsk_b2, mk_b2 = hb2.eap_keys_calculation(
+            bytes.fromhex(self.CK_HEX), bytes.fromhex(self.IK_HEX)
+        )
+        hb2.KENCR, hb2.KAUT, hb2.MSK, hb2.EMSK, hb2.MK = k_encr_b2, k_aut_b2, msk_b2, emsk_b2, mk_b2
+        hb2.current_counter = None
+        hb2.next_reauth_id = "4reauth-init@nai.epc.mnc003.mcc454.3gppnetwork.org"
+        self.assertEqual(hb2.state_2(retry=False), (SM_NS["OK"], ""))
+        self.assertFalse(hb2._aka_authenticated)
+        self.assertIsNone(hb2.current_counter)
+        self.assertEqual(hb2.next_reauth_id, "4reauth-init@nai.epc.mnc003.mcc454.3gppnetwork.org")
+        self.assertEqual(hb2.MSK, msk_b2)
+        self.assertEqual(hb2.EMSK, emsk_b2)
+        self.assertEqual(hb2.state_3(), (SM_NS["OTHER_ERROR"], "EAP SUCCESS BEFORE AKA AUTH"))
+        self.assertEqual(hb2.AUTH_payload, b"")
+
+        # Case B3: Fast re-authentication with mismatched AT_CHECKCODE MUST send AKA-Client-Error(0)
+        # before decrypting or updating any state (RFC 4187 §9.7 / §10.13).
+        step_b3 = {"n": 0}
+
+        def responder_bad_reauth_cc(kind, eap_bytes):
+            step_b3["n"] += 1
+            if step_b3["n"] == 1:
+                return _make_server_reauth(
+                    7,
+                    k_encr_b3,
+                    k_aut_b3,
+                    counter=6,
+                    nonce_s=nonce_s,
+                    next_reauth_id="4reauth-tampered@nai.epc.mnc003.mcc454.3gppnetwork.org",
+                    checkcode=b"\xbb" * 20,
+                )
+            return bytes([4, 7, 0, 4])
+
+        hb3, k_aut_b3, sent_b3, _ = self._make_harness(responder_bad_reauth_cc)
+        k_encr_b3, _, msk_b3, emsk_b3, mk_b3 = hb3.eap_keys_calculation(
+            bytes.fromhex(self.CK_HEX), bytes.fromhex(self.IK_HEX)
+        )
+        hb3.KENCR, hb3.KAUT, hb3.MSK, hb3.EMSK, hb3.MK = k_encr_b3, k_aut_b3, msk_b3, emsk_b3, mk_b3
+        hb3.current_counter = 5
+        hb3.next_reauth_id = "4reauth-keep@nai.epc.mnc003.mcc454.3gppnetwork.org"
+        self.assertEqual(hb3.state_2(retry=False), (SM_NS["OTHER_ERROR"], "EAP REAUTH CHECKCODE MISMATCH"))
+        self.assertEqual(sent_b3[-1], FUNCS["build_eap_aka_client_error"](7, 0))
+        self.assertFalse(hb3._aka_authenticated)
+        self.assertEqual(hb3.current_counter, 5)
+        self.assertEqual(hb3.next_reauth_id, "4reauth-keep@nai.epc.mnc003.mcc454.3gppnetwork.org")
+        self.assertEqual(hb3.MSK, msk_b3)
+        self.assertEqual(hb3.AUTH_payload, b"")
+
+        # Case C: Valid AT_MAC, absent AT_CHECKCODE, and COUNTER > current_counter ->
+        # updates next_reauth_id/counter/keys, marks authenticated, and accepts EAP-Success
+        step_c = {"n": 0}
+
+        def responder_reauth_ok(kind, eap_bytes):
+            step_c["n"] += 1
+            if step_c["n"] == 1:
+                return _make_server_reauth(
+                    5,
+                    k_encr_c,
+                    k_aut_c,
+                    counter=6,
+                    nonce_s=nonce_s,
+                    next_reauth_id="4reauth-next@nai.epc.mnc003.mcc454.3gppnetwork.org",
+                )
+            return bytes([3, 5, 0, 4])
+
+        hc, k_aut_c, _, _ = self._make_harness(responder_reauth_ok)
+        k_encr_c, _, _, _, mk_c = hc.eap_keys_calculation(
+            bytes.fromhex(self.CK_HEX), bytes.fromhex(self.IK_HEX)
+        )
+        hc.KENCR, hc.KAUT, hc.MK = k_encr_c, k_aut_c, mk_c
+        hc.current_counter = 5
+        self.assertEqual(hc.state_2(retry=False), (SM_NS["OK"], ""))
+        self.assertTrue(hc._aka_authenticated)
+        self.assertEqual(hc.current_counter, 6)
+        self.assertEqual(hc.next_reauth_id, "4reauth-next@nai.epc.mnc003.mcc454.3gppnetwork.org")
+        self.assertEqual(hc.state_3(), (SM_NS["OK"], ""))
+        self.assertEqual(len(hc.AUTH_payload), 32)
+
+    def test_retransmitted_aka_identity_not_double_counted_in_checkcode(self):
+        rand = b"\x1c" * 16
+        autn = b"\x2d" * 16
+        id_req = _make_aka_packet(1, 1, 5, bytes([10, 1, 0, 0]))
+        step = {"n": 0}
+        first_id_resp = {}
+
+        def responder(kind, eap_bytes):
+            step["n"] += 1
+            if step["n"] == 1:
+                return id_req
+            if step["n"] == 2:
+                first_id_resp["pkt"] = eap_bytes
+                # Retransmit the exact same AKA-Identity request (same EAP Identifier=1)
+                return id_req
+            if step["n"] == 3:
+                # Server computes AT_CHECKCODE over a single (req, resp) round per RFC 4187 §10.13
+                cc = hashlib.sha1(id_req + first_id_resp["pkt"]).digest()
+                attrs = (
+                    bytes([1, 5, 0, 0]) + rand
+                    + bytes([2, 5, 0, 0]) + autn
+                    + bytes([134, 6, 0, 0]) + cc
+                )
+                return _sign_server_aka(1, 2, 1, attrs, k_aut)
+            self.assertIn("AT_CHECKCODE(len=20)", FUNCS["format_eap_summary"](eap_bytes))
+            self.assertTrue(FUNCS["verify_eap_aka_mac"](eap_bytes, k_aut))
+            return bytes([3, 2, 0, 4])
+
+        h, k_aut, _, logs = self._make_harness(responder)
+        self.assertEqual(h.state_2(retry=False), (SM_NS["REPEAT_STATE"], "EAP IDENTITY REQUESTED"))
+        self.assertEqual(h.state_2(retry=True), (SM_NS["REPEAT_STATE"], "EAP IDENTITY REQUESTED"))
+        self.assertEqual(len(h._aka_identity_packets), 2)  # NOT 4
+        self.assertEqual(h.state_2(retry=True), (SM_NS["OK"], ""))
+        self.assertEqual(h.state_3(), (SM_NS["OK"], ""))
+        self.assertEqual(len(h.AUTH_payload), 32)
+        self.assertTrue(any("server_checkcode=ok echo_checkcode=True" in m for m in logs))
 
 
 if __name__ == "__main__":

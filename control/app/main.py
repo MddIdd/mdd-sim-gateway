@@ -408,10 +408,10 @@ def _ensure_card_draft(info: dict) -> dict | None:
             "proxy_country": "",
             "enabled": False,
             "apn": "ims",
-            "idr_mode": "apn",
             "cp_mode": "auto",
-            "sip": {**cfg.carrier_sip_defaults(mcc, mnc, iccid),
-                    "transport": "udp", "external": [],
+            # Keep carrier SIP/IDr defaults out of persisted config so lines follow
+            # engine/carrier_profiles.json updates unless the user explicitly overrides them.
+            "sip": {"transport": "udp", "external": [],
                     "webrtc": {"enable": True}},
             "debug": {"asterisk": False, "charon": False},
         }, unique_name=True)
@@ -1106,8 +1106,9 @@ def _auto_promote_card_draft(inst: dict, card_info: dict, cards: list[dict]) -> 
     previous_imeisv = str(inst.get("imeisv") or "")
     svn = (previous_imeisv[-2:] if len(previous_imeisv) == 16
            and previous_imeisv[-2:].isdigit() else _random_svn())
-    sip = cfg.merge_carrier_sip_defaults(
-        mcc, mnc, card_info.get("iccid") or imsi or imei, inst.get("sip"))
+    # Preserve only explicit per-line SIP fields; carrier profile defaults are merged
+    # dynamically at display and render time so profile updates reach auto lines.
+    sip = dict(inst.get("sip") or {})
     # A draft normally arrives already named; only a name generated here needs deduplicating.
     resolved_iccid = str(card_info.get("iccid") or inst.get("iccid") or "")
     generated_name = not str(inst.get("name") or "").strip()
@@ -4308,9 +4309,9 @@ async def api_provision(body: dict):
         raise HTTPException(400, f"PIN error: {c.error} ({c.pin_tries} tries left)")
     if not c.imsi:
         raise HTTPException(400, "could not read IMSI (is the PIN correct?)")
-    sip = cfg.merge_carrier_sip_defaults(
-        c.mcc, c.mnc, c.iccid or c.imsi,
-        body.get("sip") or {"transport": "udp", "external": []})
+    # Preserve only caller-supplied SIP overrides; carrier profile defaults are merged
+    # dynamically by render_instance_json() so profile updates reach auto lines.
+    sip = dict(body.get("sip") or {"transport": "udp", "external": []})
     sip.setdefault("webrtc", {"enable": bool(body.get("webrtc", True))})
     # SMSC: manual override wins; otherwise read from the SIM (EF_SMSP, authoritative).
     # If the SIM can't provide it we ask the user to type it (no carrier presets).
@@ -4353,10 +4354,11 @@ async def api_provision(body: dict):
         "msisdn": body.get("msisdn", ""),
         "msisdn_source": "manual" if str(body.get("msisdn") or "").strip() else "",
         "enabled": True, "sip": sip,
-        # APN + ePDG identity (IDr) encoding for the SWu tunnel. apn defaults to 'ims'; idr_mode
-        # defaults to 'fqdn' (real-UE APN-FQDN form). Normalised in config.render_instance_json.
+        # APN + ePDG identity (IDr) encoding for the SWu tunnel. Explicit idr_mode overrides
+        # ('apn' or 'fqdn') are stored; omitted/'auto' resolves via carrier_profiles -> 'apn'.
         "apn": cfg.normalize_apn(body.get("apn", "")),
-        "idr_mode": cfg.normalize_idr_mode(body.get("idr_mode", "")),
+        **({"idr_mode": cfg.normalize_idr_mode_override(body.get("idr_mode", ""))}
+           if cfg.normalize_idr_mode_override(body.get("idr_mode", "")) else {}),
         "cp_mode": cfg.normalize_cp_mode(body.get("cp_mode", "")),
         **({"epdg": cfg.normalize_epdg(body.get("epdg", ""))}
            if cfg.normalize_epdg(body.get("epdg", "")) else {}),

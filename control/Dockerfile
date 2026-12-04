@@ -124,6 +124,7 @@ WORKDIR /app/control
 
 # App code + built WebUI, mirroring the repo layout under /app.
 COPY control/ /app/control/
+COPY engine/carrier_profiles.json /app/engine/carrier_profiles.json
 COPY host/mdd_update.py /app/host/mdd_update.py
 COPY host/mdd_container_update.py /app/host/mdd_container_update.py
 COPY VERSION /app/VERSION

@@ -1,8 +1,9 @@
 """Declarative per-carrier VoWiFi/IMS protocol defaults.
 
 All empirically verified carrier overrides (non-standard ePDG FQDN, preferred SWu
-CP address family, PANI country, IMS access type, and SIP URI flags) live in a
-single JSON file: ``control/app/data/carrier_profiles.json``.
+CP address family, IDr mode, PANI country, IMS access type, and SIP URI flags)
+live in a single JSON file shared by Control and Engine:
+``engine/carrier_profiles.json``.
 
 Explicit per-line settings saved in config.yaml always win over these defaults.
 """
@@ -12,7 +13,7 @@ from functools import lru_cache
 import json
 from pathlib import Path
 
-DATA_PATH = Path(__file__).resolve().parent / "data" / "carrier_profiles.json"
+DATA_PATH = Path(__file__).resolve().parents[2] / "engine" / "carrier_profiles.json"
 
 SIP_PROFILE_KEYS = (
     "pani_country",
@@ -96,6 +97,12 @@ def cp_preference(mcc: str, mnc: str, path: Path | str | None = None) -> str:
     """Return the carrier's verified starting CP family, or ``''``."""
     cp = str(profile_for(mcc, mnc, path).get("cp_mode") or "").strip().lower()
     return cp if cp in ("v6", "v4", "dual") else ""
+
+
+def idr_mode_for(mcc: str, mnc: str, path: Path | str | None = None) -> str:
+    """Return the carrier's verified IDr mode (``'apn'`` or ``'fqdn'``), or ``''``."""
+    mode = str(profile_for(mcc, mnc, path).get("idr_mode") or "").strip().lower()
+    return mode if mode in ("apn", "fqdn") else ""
 
 
 def sip_profiles(path: Path | str | None = None) -> dict[str, dict]:

@@ -42,7 +42,7 @@
       "epdg": "wlan.three.com.hk",
       "cp_mode": "dual",
       "pani_country": "HK",
-      "notes": "Issue #277: standard 3GPP ePDG FQDN points to 127.0.0.1; IPv4 IMS PDN rejects v6-only CP with EAP FAILURE; IMS REGISTER requires PANI with unicast i-wlan-node-id and country=HK."
+      "notes": "Issue #277: standard 3GPP ePDG FQDN points to 127.0.0.1; IPv4 IMS PDN fails on v6-only CP with EAP FAILURE while dual/v4 succeed; reporter registered successfully on IMS with quoted unicast i-wlan-node-id and country=HK in PANI (after unquoted unicast i-wlan-node-id without country failed with 403)."
     }
   }
 }

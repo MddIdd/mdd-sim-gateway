@@ -880,6 +880,12 @@ def _upsert_instance_locked(inst: dict, unique_name: bool = False) -> dict:
             merged["epdg"] = epdg_val
         else:
             merged.pop("epdg", None)
+    if "idr_mode" in merged:
+        idr_val = normalize_idr_mode_override(merged.get("idr_mode"))
+        if idr_val:
+            merged["idr_mode"] = idr_val
+        else:
+            merged.pop("idr_mode", None)
     # Self-heal documents polluted by an older release. The restart diff also ignores these
     # keys, so this cleanup remains metadata-only when the operator merely renames a line.
     for key in RUNTIME_ONLY_INSTANCE_FIELDS:
@@ -1077,18 +1083,26 @@ def normalize_apn(apn: str) -> str:
     return a or "ims"
 
 
-def normalize_idr_mode(mode: str) -> str:
-    """How the ePDG identity (IDr) is encoded in IKE_AUTH (3GPP TS 24.302 clause 7.2.2.1):
-      'apn' (default) — the bare APN string (e.g. 'ims'). Most carriers' ePDGs expect this, and
-                        it is the empirically-proven, widely-accepted form.
-      'fqdn'          — the operator APN-FQDN a real UE builds:
-                        <apn>.apn.epc.mnc<MNC3>.mcc<MCC3>.pub.3gppnetwork.org
-                        A minority of stricter ePDGs require this form; note it is rejected by some
-                        networks (they fail EAP with AUTHENTICATION_FAILED on it).
-    Defaults to 'apn' as the safe, widely-accepted form; falls back to 'apn' for any unrecognised
-    value. Set 'fqdn' per-line only for a carrier that needs it."""
+def normalize_idr_mode_override(mode: str) -> str:
+    """Return an explicit per-line IDr override (``'apn'`` or ``'fqdn'``), or ``''`` for auto."""
     m = (mode or "").strip().lower()
-    return m if m in ("apn", "fqdn") else "apn"
+    return m if m in ("apn", "fqdn") else ""
+
+
+def normalize_idr_mode(mode: str, mcc: str = "", mnc: str = "") -> str:
+    """Resolve how the ePDG identity (IDr) is encoded in IKE_AUTH (3GPP TS 24.302 clause 7.2.2.1):
+      1. Explicit per-line override ('apn' or 'fqdn')
+      2. Verified carrier profile default (engine/carrier_profiles.json)
+      3. Global fallback 'apn' (the bare APN string, e.g. 'ims').
+    Blank or 'auto' falls through steps 2 -> 3."""
+    explicit = normalize_idr_mode_override(mode)
+    if explicit:
+        return explicit
+    if mcc and mnc:
+        carrier_default = carrier_profiles.idr_mode_for(mcc, mnc)
+        if carrier_default:
+            return carrier_default
+    return "apn"
 
 
 def normalize_cp_mode(mode: str) -> str:
@@ -1106,7 +1120,7 @@ def normalize_cp_mode(mode: str) -> str:
 
 
 # Carrier protocol defaults are stored in a single declarative file:
-# control/app/data/carrier_profiles.json (keyed by canonical MCC3-MNC3).
+# engine/carrier_profiles.json (keyed by canonical MCC3-MNC3).
 # These module-level views are kept for backwards compatibility with callers/tests.
 CARRIER_CP_PREF = carrier_profiles.cp_preferences()
 CARRIER_SIP_PROFILES = carrier_profiles.sip_profiles()
@@ -1262,7 +1276,7 @@ def _render_instance_json(inst: dict, settings: dict) -> dict:
         "pcscf": inst.get("pcscf", ""),
         # Usually blank so the Engine derives the standard 3GPP ePDG hostname.
         # Carries an explicit per-line override, a verified carrier-profile ePDG
-        # override (control/app/data/carrier_profiles.json), or — in an isolated
+        # override (engine/carrier_profiles.json), or — in an isolated
         # country-egress run — the one-run IPv4 peer resolved by Control.
         "epdg": (normalize_epdg(inst.get("epdg", ""))
                  or carrier_profiles.epdg_override(inst["mcc"], inst["mnc"])),
@@ -1335,11 +1349,10 @@ def _render_instance_json(inst: dict, settings: dict) -> dict:
         "accept_epdg_esp_rekey": bool(inst.get("accept_epdg_esp_rekey",
                                                (settings.get("rekey", {}) or {}).get("accept_epdg", False))),
         # APN + ePDG-identity (IDr) encoding for the SWu tunnel. apn defaults to the standard IMS
-        # APN 'ims'; idr_mode defaults to 'apn' (the bare-APN form most carriers' ePDGs expect and
-        # the proven-safe default) and may be set to 'fqdn' for the stricter ePDGs that require the
-        # operator APN-FQDN. See swu_ike.py (SWU_APN / SWU_IDR_MODE).
+        # APN 'ims'; idr_mode resolves explicit override -> carrier profile -> global 'apn'.
+        # See swu_ike.py (SWU_APN / SWU_IDR_MODE).
         "apn": normalize_apn(inst.get("apn", "")),
-        "idr_mode": normalize_idr_mode(inst.get("idr_mode", "")),
+        "idr_mode": normalize_idr_mode(inst.get("idr_mode", ""), inst["mcc"], inst["mnc"]),
         # SWu CFG request address family (must match the carrier's IMS PDN). Defaults to 'auto'
         # (discovery ladder + carrier DB); 'v6' Telus/EE, 'v4' Vodafone UK, 'dual' both. When auto,
         # cp_mode_order gives the engine the discovery ladder (carrier-DB preference first).

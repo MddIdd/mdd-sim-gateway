@@ -258,6 +258,7 @@ COPY log_capture.py  /usr/local/bin/log_capture.py
 COPY vowifi_trace.py /usr/local/bin/vowifi_trace.py
 COPY render.py       /usr/local/bin/render.py
 COPY notify.py       /usr/local/bin/notify.py
+COPY carrier_profiles.json /opt/mdd-sim-gateway/carrier_profiles.json
 COPY templates/      /opt/mdd-sim-gateway/templates/
 COPY entrypoint.sh   /entrypoint.sh
 RUN chmod +x /usr/local/bin/*.py /entrypoint.sh

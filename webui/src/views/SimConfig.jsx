@@ -4,7 +4,7 @@ import { useI18n } from '../i18n.jsx'
 
 const emptyInstance = () => ({
   id: '', name: '', imsi: '', mcc: '', mnc: '', imei: '', imeisv: '', pin: '', reader: '', proxy_country: '',
-  reader_index: 0, reader_port: '', msisdn: '', smsc: '', enabled: true, apn: 'ims', epdg: '', idr_mode: 'apn', cp_mode: 'auto',
+  reader_index: 0, reader_port: '', msisdn: '', smsc: '', enabled: true, apn: 'ims', epdg: '', idr_mode: 'auto', cp_mode: 'auto',
   sip: { webrtc: { enable: true } },
   debug: { asterisk: false, charon: false },
 })
@@ -348,7 +348,8 @@ export default function SimConfig({ instances, selected, refresh, cards, setSele
               placeholder={t('Automatic carrier default')} />
           </Field>
           <Field label={t('ePDG identity (IDr)')}>
-            <select value={form.idr_mode ?? 'apn'} onChange={(e) => upd({ idr_mode: e.target.value })}>
+            <select value={form.idr_mode || 'auto'} onChange={(e) => upd({ idr_mode: e.target.value })}>
+              <option value="auto">{t('Automatic carrier default')}</option>
               <option value="apn">{t('Bare APN (default)')}</option>
               <option value="fqdn">APN-FQDN</option>
             </select>

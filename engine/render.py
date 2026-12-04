@@ -234,24 +234,28 @@ def sanitize_uri_params(value):
     return ";".join(kept)[:MAX_URI_PARAMS_LEN].rstrip(";")
 
 
-# Fallback map for hand-authored standalone instance.json files lacking an explicit
-# "epdg". In normal deployments Control populates "epdg" from
-# control/app/data/carrier_profiles.json; when running from a repo checkout we load
-# that same JSON directly so there is one source of truth.
-_FALLBACK_CARRIER_EPDG_OVERRIDES = {
-    ("454", "003"): "wlan.three.com.hk",
-}
+# Single source of truth for non-standard carrier ePDGs: engine/carrier_profiles.json,
+# copied into the Engine image at /opt/mdd-sim-gateway/carrier_profiles.json and into
+# Control at /app/engine/carrier_profiles.json. Never maintain a second hardcoded table here.
+INSTALLED_CARRIER_PROFILES_PATH = "/opt/mdd-sim-gateway/carrier_profiles.json"
 
 
-def _load_carrier_epdg_overrides():
-    profiles_path = os.path.join(
-        os.path.dirname(os.path.abspath(__file__)),
-        "..", "control", "app", "data", "carrier_profiles.json",
-    )
-    if not os.path.isfile(profiles_path):
-        return dict(_FALLBACK_CARRIER_EPDG_OVERRIDES)
+def _carrier_profiles_path():
+    override = os.environ.get("MDD_CARRIER_PROFILES", "").strip()
+    if override:
+        return override
+    sibling = os.path.join(os.path.dirname(os.path.abspath(__file__)), "carrier_profiles.json")
+    if os.path.isfile(sibling):
+        return sibling
+    return INSTALLED_CARRIER_PROFILES_PATH
+
+
+def load_carrier_epdg_overrides(path=None):
+    target = path or _carrier_profiles_path()
+    if not target or not os.path.isfile(target):
+        return {}
     try:
-        with open(profiles_path, encoding="utf-8") as handle:
+        with open(target, encoding="utf-8") as handle:
             raw = json.load(handle)
         out = {}
         for key, entry in (raw.get("profiles") or {}).items():
@@ -263,16 +267,17 @@ def _load_carrier_epdg_overrides():
                 out[(mcc.zfill(3), mnc.zfill(3))] = epdg
         return out
     except Exception:
-        return dict(_FALLBACK_CARRIER_EPDG_OVERRIDES)
+        return {}
 
 
-CARRIER_EPDG_OVERRIDES = _load_carrier_epdg_overrides()
+CARRIER_EPDG_OVERRIDES = load_carrier_epdg_overrides()
 
 
 def default_epdg_fqdn(mcc, mnc):
     mcc3 = str(mcc).zfill(3)
     mnc3 = str(mnc).zfill(3)
-    return CARRIER_EPDG_OVERRIDES.get((mcc3, mnc3)) or f"epdg.epc.mnc{mnc3}.mcc{mcc3}.pub.3gppnetwork.org"
+    overrides = load_carrier_epdg_overrides()
+    return overrides.get((mcc3, mnc3)) or f"epdg.epc.mnc{mnc3}.mcc{mcc3}.pub.3gppnetwork.org"
 
 
 def build_context(cfg):

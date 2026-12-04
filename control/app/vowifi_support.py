@@ -78,14 +78,14 @@ def unusable_epdg_address(address) -> bool:
 
 
 # Carriers whose real ePDG does not live at the standard 3GPP TS 23.003 FQDN
-# (loaded from control/app/data/carrier_profiles.json).
+# (loaded from engine/carrier_profiles.json).
 CARRIER_EPDG_OVERRIDES = carrier_profiles.epdg_overrides()
 
 
 def epdg_fqdn(mcc: str, mnc: str) -> str:
     mcc3 = str(mcc).zfill(3)
     mnc3 = str(mnc).zfill(3)
-    override = CARRIER_EPDG_OVERRIDES.get((mcc3, mnc3)) or carrier_profiles.epdg_override(mcc3, mnc3)
+    override = carrier_profiles.epdg_override(mcc3, mnc3)
     if override:
         return override
     return f"epdg.epc.mnc{mnc3}.mcc{mcc3}.pub.3gppnetwork.org"

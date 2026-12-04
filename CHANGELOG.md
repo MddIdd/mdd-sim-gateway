@@ -4,6 +4,48 @@ All notable changes follow Keep a Changelog and Semantic Versioning.
 
 ## [Unreleased]
 
+## [1.14.6-rc2] - 2026-12-03
+
+Pre-release candidate superseding v1.14.6-rc1 with full RFC 4187 EAP-AKA failure-path
+and fast-reauthentication integrity enforcement (#277). Automatic update targets remain v1.14.3.
+
+### Fixed
+
+- Enforced RFC 4187 rejection on invalid or missing `AT_MAC` and mismatched `AT_CHECKCODE`
+  in both `AKA-Challenge` and `AKA-Reauthentication` (sending `AKA-Client-Error(0)` without
+  returning `AT_RES` or computing IKE `AUTH`, while still permitting absent `AT_CHECKCODE`) (#277).
+- Enforced `AT_RESULT_IND` protected-result state machine and unified `AKA-Notification` phase
+  and integrity checks across `state_2` and `state_3`: requires verified protected
+  `AKA-Notification(32768)` before accepting `EAP-Success` when negotiated, rejects post-auth
+  unprotected (`P=1`) notifications, and terminates auth after failure notifications (#277).
+- Hardened `AKA-Reauthentication` counter validation (RFC 4187 §5.1 / §5.5): first counter
+  must be `>= 1`, subsequent counters must strictly increase, and `AT_COUNTER_TOO_SMALL`
+  preserves `next_reauth_id`, `current_counter`, and session keys until full auth completes (#277).
+- Deduplicated retransmitted `AKA-Identity` packets by EAP identifier before computing
+  `AT_CHECKCODE` (RFC 4187 §10.13) and ensured `state_3` only returns `OK` on verified
+  `EAP-Success` (#277).
+
+## [1.14.6-rc1] - 2026-12-03
+
+Pre-release candidate for 3HK (454-03) and strict EAP-AKA carrier compatibility (#277).
+Automatic update targets remain v1.14.3.
+
+### Added
+
+- Built-in carrier ePDG mapping for 3 Hong Kong (`454-03` -> `wlan.three.com.hk`) across
+  VoWiFi support assessment, egress resolution, status reporting, and engine rendering,
+  plus an optional per-line **ePDG address** override in the WebUI line settings (#277).
+- RFC 4187 EAP-AKA `AT_CHECKCODE` verification/echo after `AKA-Identity` exchanges,
+  `AT_RESULT_IND` echo with protected `AKA-Notification` (`AT_MAC`) handling, and
+  multi-round `REPEAT_STATE` loops in `swu_ike.py` (#277).
+- Redaction-safe EAP packet summary logging (`code / type / subtype / attribute names`)
+  and local verification of the server's `AT_MAC` on `AKA-Challenge` (#277).
+
+### Fixed
+
+- Plain log redaction no longer blanks the two lines after `received decoded message`,
+  preserving EAP summaries and auth failure reasons in support bundles (#277).
+
 ## [1.14.5] - 2026-11-30
 
 Hotfix for v1.14.4. Automatic update targets remain v1.14.3.

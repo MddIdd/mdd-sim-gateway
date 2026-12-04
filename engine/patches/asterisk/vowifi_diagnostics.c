@@ -104,21 +104,30 @@ static const char *mdd_trace_method(const pj_str_t *method)
 static void mdd_trace_security(struct ast_json *obj, pjsip_msg *msg, const char *name, const char *key)
 {
 	pj_str_t header_name = pj_str((char *) name);
-	pjsip_generic_string_hdr *header = pjsip_msg_find_hdr_by_name(msg, &header_name, NULL);
+	pjsip_hdr *header = pjsip_msg_find_hdr_by_name(msg, &header_name, NULL);
 	static const char *names[] = { "port-c", "port-s", "spi-c", "spi-s" };
 	static const char *keys[] = { "port_c", "port_s", "spi_c", "spi_s" };
-	char text[1025], token[16], *found, *end;
+	char text[4096], token[16], *found, *end;
+	const char *body;
 	struct ast_json *values;
-	int i;
+	int i, printed;
 	unsigned long value;
-	if (!header || header->hvalue.slen <= 0 || header->hvalue.slen > 1024) {
+	if (!header) {
 		return;
 	}
-	snprintf(text, sizeof(text), "%.*s", (int) header->hvalue.slen, header->hvalue.ptr);
+	/* Works for both pjsip_generic_string_hdr (Security-Server / Security-Verify)
+	 * and pjsip_generic_array_hdr (Security-Client built by volte.c). */
+	printed = pjsip_hdr_print_on(header, text, sizeof(text) - 1);
+	if (printed <= 0 || printed >= (int) sizeof(text)) {
+		return;
+	}
+	text[printed] = '\0';
+	body = strchr(text, ':');
+	body = body ? body + 1 : text;
 	values = ast_json_object_create();
 	for (i = 0; i < 4; ++i) {
 		snprintf(token, sizeof(token), "%s=", names[i]);
-		found = strcasestr(text, token);
+		found = strcasestr(body, token);
 		if (!found || !isdigit((unsigned char) found[strlen(token)])) {
 			continue;
 		}

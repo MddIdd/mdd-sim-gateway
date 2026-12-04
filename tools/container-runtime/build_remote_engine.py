@@ -15,8 +15,8 @@ import tarfile
 ROOT = Path(__file__).resolve().parents[2]
 ENGINE_FILES = (
     "Dockerfile.overlay", "pin_keeper.py", "ami_usim.py", "swu_ike.py",
-    "outer_transport.py", "log_capture.py", "render.py", "notify.py",
-    "templates", "entrypoint.sh",
+    "outer_transport.py", "log_capture.py", "vowifi_trace.py", "render.py",
+    "notify.py", "carrier_profiles.json", "templates", "entrypoint.sh",
 )
 
 

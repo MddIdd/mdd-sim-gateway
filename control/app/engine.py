@@ -65,6 +65,8 @@ _SIP_EVIDENCE = re.compile(
     r"|No response received"                # the registration timed out with no answer
     r"|transport '[^']+' failed"            # the tunnel died under an established transport
     r"|Status: \w+"                         # Asterisk's own registration verdict
+    r"|[Ff]atal response '\d{3}'"           # outbound registration rejection (legacy wording)
+    r"|'\d{3}' [Ff]atal response"           # Asterisk res_pjsip_outbound_registration wording
     r"|Failed to authenticate"
     r"|[Uu]nable to register")
 # A DEBUG line only earns its place when it carries an actual SIP status line.
@@ -257,9 +259,9 @@ def registration_failure_evidence(log_tail: str) -> dict:
         # deliberately does not match and therefore remains on the conservative slow path.
         if "no response received" in low:
             return {"kind": "unanswered"}
-        match = re.search(r"fatal response '(\d+)'", low)
+        match = re.search(r"(?:fatal response '(\d+)'|'(\d+)' fatal response)", low)
         if match:
-            return {"kind": "rejected", "sip_status": int(match.group(1))}
+            return {"kind": "rejected", "sip_status": int(match.group(1) or match.group(2))}
     return {"kind": "unknown"}
 
 

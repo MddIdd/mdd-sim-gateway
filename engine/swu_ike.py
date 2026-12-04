@@ -17,6 +17,7 @@ import ctypes
 import signal
 import requests
 import hashlib
+import hmac as _stdlib_hmac
 import ipaddress
 
 from outer_transport import proxy_udp_socket
@@ -583,11 +584,14 @@ def requests_permanent_eap_identity(attributes):
     """Whether EAP-AKA asks the UE for a permanent/full-auth identity."""
     if not attributes:
         return False
-    return attributes[0][0] in (
-        AT_PERMANENT_ID_REQ,
-        AT_ANY_ID_REQ,
-        AT_FULLAUTH_ID_REQ,
-        AT_IDENTITY,
+    return any(
+        attr[0] in (
+            AT_PERMANENT_ID_REQ,
+            AT_ANY_ID_REQ,
+            AT_FULLAUTH_ID_REQ,
+            AT_IDENTITY,
+        )
+        for attr in attributes
     )
 
 
@@ -599,6 +603,250 @@ def build_eap_identity_response(identifier, identity):
             + struct.pack('!H', 5 + len(identity_bytes))
             + bytes([EAP_IDENTITY])
             + identity_bytes)
+
+
+_EAP_CODE_NAMES = {
+    1: "Request",
+    2: "Response",
+    3: "Success",
+    4: "Failure",
+}
+_EAP_TYPE_NAMES = {
+    1: "Identity",
+    2: "Notification",
+    3: "Nak",
+    18: "EAP-SIM",
+    23: "EAP-AKA",
+    50: "EAP-AKA'",
+}
+_EAP_AKA_SUBTYPE_NAMES = {
+    1: "AKA-Challenge",
+    2: "AKA-Auth-Reject",
+    4: "AKA-Sync-Failure",
+    5: "AKA-Identity",
+    12: "AKA-Notification",
+    13: "AKA-Reauthentication",
+    14: "AKA-Client-Error",
+}
+_EAP_AKA_ATTR_NAMES = {
+    1: "AT_RAND",
+    2: "AT_AUTN",
+    3: "AT_RES",
+    4: "AT_AUTS",
+    6: "AT_PADDING",
+    7: "AT_NONCE_MT",
+    10: "AT_PERMANENT_ID_REQ",
+    11: "AT_MAC",
+    12: "AT_NOTIFICATION",
+    13: "AT_ANY_ID_REQ",
+    14: "AT_IDENTITY",
+    15: "AT_VERSION_LIST",
+    16: "AT_SELECTED_VERSION",
+    17: "AT_FULLAUTH_ID_REQ",
+    19: "AT_COUNTER",
+    20: "AT_COUNTER_TOO_SMALL",
+    21: "AT_NONCE_S",
+    22: "AT_CLIENT_ERROR_CODE",
+    23: "AT_KDF_INPUT",
+    24: "AT_KDF",
+    129: "AT_IV",
+    130: "AT_ENCR_DATA",
+    132: "AT_NEXT_PSEUDONYM",
+    133: "AT_NEXT_REAUTH_ID",
+    134: "AT_CHECKCODE",
+    135: "AT_RESULT_IND",
+    136: "AT_BIDDING",
+    137: "AT_IPMS_IND",
+    138: "AT_IPMS_RES",
+    139: "AT_TRUST_IND",
+}
+
+
+def format_eap_summary(raw_eap):
+    """Return a redaction-safe one-line summary of an EAP packet.
+
+    Logs only packet code, identifier, method type, AKA subtype, and attribute
+    names/non-secret metadata (notification/error codes, checkcode byte length).
+    Never emits IMSI, NAI, RAND, AUTN, RES, MAC, or encrypted payloads.
+    """
+    if not raw_eap or len(raw_eap) < 4:
+        return "malformed(len=%d)" % (len(raw_eap) if raw_eap else 0)
+    code = raw_eap[0]
+    identifier = raw_eap[1]
+    code_name = _EAP_CODE_NAMES.get(code, "Unknown")
+    if code in (3, 4) or len(raw_eap) < 5:
+        return "code=%d(%s) id=%d" % (code, code_name, identifier)
+    eap_type = raw_eap[4]
+    type_name = _EAP_TYPE_NAMES.get(eap_type, "Type-%d" % eap_type)
+    if eap_type not in (23, 50) or len(raw_eap) < 8:
+        return "code=%d(%s) id=%d type=%d(%s) data_len=%d" % (
+            code, code_name, identifier, eap_type, type_name, max(0, len(raw_eap) - 5)
+        )
+    subtype = raw_eap[5]
+    subtype_name = _EAP_AKA_SUBTYPE_NAMES.get(subtype, "Subtype-%d" % subtype)
+    attrs = []
+    pos = 8
+    limit = min(len(raw_eap), struct.unpack("!H", raw_eap[2:4])[0])
+    while pos + 4 <= limit:
+        attr_type = raw_eap[pos]
+        attr_words = raw_eap[pos + 1]
+        if attr_words == 0 or pos + attr_words * 4 > limit:
+            attrs.append("AT_%d(malformed)" % attr_type)
+            break
+        name = _EAP_AKA_ATTR_NAMES.get(attr_type, "AT_%d" % attr_type)
+        if attr_type == 12:
+            notif = struct.unpack("!H", raw_eap[pos + 2:pos + 4])[0]
+            attrs.append("%s(code=%d)" % (name, notif))
+        elif attr_type == 22:
+            err_code = struct.unpack("!H", raw_eap[pos + 2:pos + 4])[0]
+            attrs.append("%s(code=%d)" % (name, err_code))
+        elif attr_type == 134:
+            cc_bytes = max(0, attr_words * 4 - 4)
+            attrs.append("%s(%s)" % (name, "empty" if cc_bytes == 0 else "len=%d" % cc_bytes))
+        else:
+            attrs.append(name)
+        pos += attr_words * 4
+    return "code=%d(%s) id=%d type=%d(%s) subtype=%d(%s) attrs=[%s]" % (
+        code, code_name, identifier, eap_type, type_name, subtype, subtype_name, ", ".join(attrs)
+    )
+
+
+def compute_eap_aka_checkcode(identity_packets):
+    """RFC 4187 §10.13: SHA-1 over all concatenated EAP-Request/AKA-Identity
+    and EAP-Response/AKA-Identity packets exchanged in this session."""
+    if not identity_packets:
+        return b""
+    digest = hashlib.sha1()
+    for pkt in identity_packets:
+        digest.update(pkt)
+    return digest.digest()
+
+
+def encode_eap_aka_checkcode_attr(checkcode):
+    """Encode an RFC 4187 §10.13 AT_CHECKCODE attribute (empty or 20-byte SHA-1)."""
+    if not checkcode:
+        return bytes([AT_CHECKCODE, 1, 0, 0])
+    if len(checkcode) % 4 != 0:
+        raise ValueError("AT_CHECKCODE length must be a multiple of 4, got %d" % len(checkcode))
+    return bytes([AT_CHECKCODE, 1 + len(checkcode) // 4, 0, 0]) + checkcode
+
+
+def verify_eap_aka_mac(raw_eap, k_aut, extra=b""):
+    """Verify the RFC 4187 §10.15 AT_MAC on a received EAP-AKA packet.
+
+    Returns True/False if AT_MAC is present and k_aut is available, or None if
+    AT_MAC is absent/malformed or k_aut is empty.
+    """
+    if not raw_eap or len(raw_eap) < 8 or not k_aut:
+        return None
+    limit = min(len(raw_eap), struct.unpack("!H", raw_eap[2:4])[0])
+    pos = 8
+    while pos + 4 <= limit:
+        attr_type = raw_eap[pos]
+        attr_words = raw_eap[pos + 1]
+        if attr_words == 0 or pos + attr_words * 4 > limit:
+            return None
+        if attr_type == AT_MAC:
+            if attr_words != 5 or pos + 20 > limit:
+                return None
+            received_mac = raw_eap[pos + 4:pos + 20]
+            zeroed = raw_eap[:pos + 4] + bytes(16) + raw_eap[pos + 20:limit]
+            expected = _stdlib_hmac.new(k_aut, zeroed + extra, hashlib.sha1).digest()[:16]
+            return _stdlib_hmac.compare_digest(received_mac, expected)
+        pos += attr_words * 4
+    return None
+
+
+def verify_eap_aka_checkcode(attributes, identity_packets):
+    """Compare the server's AT_CHECKCODE attribute against our recorded AKA-Identity packets.
+
+    Returns one of: 'absent', 'ok_empty', 'ok', 'mismatch'.
+    """
+    found = [val for attr, val in (attributes or ()) if attr == AT_CHECKCODE]
+    if not found:
+        return "absent"
+    server_cc = found[0]
+    if not server_cc:
+        return "ok_empty" if not identity_packets else "mismatch"
+    if not identity_packets:
+        return "mismatch"
+    expected = compute_eap_aka_checkcode(identity_packets)
+    return "ok" if _stdlib_hmac.compare_digest(server_cc, expected) else "mismatch"
+
+
+def build_eap_aka_challenge_response(eap_identifier, res, k_aut, *, checkcode=None, result_ind=False):
+    """Build and sign an RFC 4187 EAP-Response/AKA-Challenge packet.
+
+    When checkcode is None and result_ind is False, produces the exact same
+    AT_RES + AT_MAC layout as legacy build_eap_aka_response(). When the server
+    includes AT_CHECKCODE after an AKA-Identity round and/or AT_RESULT_IND,
+    includes those attributes before AT_MAC and covers them in the HMAC-SHA1.
+    """
+    res_len = len(res)
+    if res_len < 4 or res_len > 16:
+        raise ValueError("RES length must be between 4-16 bytes, got %d" % res_len)
+    padding_needed = (4 - (res_len % 4)) % 4
+    at_res = (
+        bytes([AT_RES, (res_len + padding_needed) // 4 + 1])
+        + struct.pack("!H", res_len * 8)
+        + res
+        + bytes(padding_needed)
+    )
+    attrs = at_res
+    if checkcode is not None:
+        attrs += encode_eap_aka_checkcode_attr(checkcode)
+    if result_ind:
+        attrs += bytes([AT_RESULT_IND, 1, 0, 0])
+    attrs += bytes([AT_MAC, 5, 0, 0]) + bytes(16)
+    total_length = 8 + len(attrs)
+    payload = (
+        bytes([EAP_RESPONSE, eap_identifier])
+        + struct.pack("!H", total_length)
+        + bytes([EAP_AKA, AKA_Challenge, 0, 0])
+        + attrs
+    )
+    mac = _stdlib_hmac.new(k_aut, payload, hashlib.sha1).digest()[:16]
+    return payload[:-16] + mac
+
+
+def build_eap_aka_notification_response(eap_identifier, notification_code, k_aut=None):
+    """Build an RFC 4187 §9.10 EAP-Response/AKA-Notification packet.
+
+    When the P bit (0x4000) is 0 (protected notification after AKA-Challenge)
+    and k_aut is available, appends AT_MAC computed with k_aut. When P=1
+    (pre-challenge unprotected notification), omits AT_MAC.
+    """
+    protected = (notification_code & 0x4000) == 0
+    if protected and k_aut:
+        payload = (
+            bytes([EAP_RESPONSE, eap_identifier])
+            + struct.pack("!H", 28)
+            + bytes([EAP_AKA, AKA_Notification, 0, 0])
+            + bytes([AT_MAC, 5, 0, 0])
+            + bytes(16)
+        )
+        mac = _stdlib_hmac.new(k_aut, payload, hashlib.sha1).digest()[:16]
+        return payload[:-16] + mac
+    return (
+        bytes([EAP_RESPONSE, eap_identifier])
+        + struct.pack("!H", 8)
+        + bytes([EAP_AKA, AKA_Notification, 0, 0])
+    )
+
+
+def build_eap_aka_client_error(eap_identifier, error_code=0):
+    """Build an RFC 4187 §9.4 / §10.22 EAP-Response/AKA-Client-Error packet.
+
+    Default error_code=0 means 'unable to process packet' (e.g. invalid or
+    missing AT_MAC, AT_CHECKCODE mismatch, or invalid AKA-Notification).
+    """
+    return (
+        bytes([EAP_RESPONSE, eap_identifier])
+        + struct.pack("!H", 12)
+        + bytes([EAP_AKA, AKA_Client_Error, 0, 0])
+        + bytes([AT_CLIENT_ERROR_CODE, 1])
+        + struct.pack("!H", error_code)
+    )
 
 
 #states
@@ -1014,6 +1262,13 @@ class swu():
         self.ike_spi_initiator_old = None
         self.ike_spi_responder_old = None
         self.next_reauth_id = None
+        self._last_raw_eap = b""
+        self._aka_identity_packets = []
+        self._aka_identity_ids = set()
+        self._aka_authenticated = False
+        self._protected_success_expected = False
+        self._protected_success_received = False
+        self._aka_notification_failed = False
         
         self.check_nat = True
         self.device_identity_requested = False
@@ -2072,6 +2327,11 @@ class swu():
         return [cfg_type,attribute_list]
         
     def decode_payload_type_eap(self, data):
+        self._last_raw_eap = bytes(data)
+        try:
+            swu_log("received EAP: %s" % format_eap_summary(self._last_raw_eap))
+        except Exception:
+            pass
         code = data[0] #1- request, 2-response, 3-success, 4-failure
         identifier = data[1]
         if code in (EAP_SUCCESS,EAP_FAILURE): 
@@ -2091,8 +2351,11 @@ class swu():
     def decode_eap_attributes(self, data):
         eap_aka_decoded = []
         position = 0
-        while position < len(data):
+        while position + 4 <= len(data):
             attribute = data[position]
+            attr_len = data[position+1]
+            if attr_len == 0 or position + attr_len * 4 > len(data):
+                break
             if attribute in (AT_PERMANENT_ID_REQ,AT_ANY_ID_REQ,AT_FULLAUTH_ID_REQ,AT_RESULT_IND,AT_COUNTER,AT_COUNTER_TOO_SMALL,AT_CLIENT_ERROR_CODE,AT_NOTIFICATION):
                 eap_aka_decoded.append((attribute,struct.unpack("!H", data[position+2:position+4])[0]))
             elif attribute in (AT_IDENTITY,AT_RES,AT_NEXT_PSEUDONYM,AT_NEXT_REAUTH_ID):
@@ -2101,19 +2364,21 @@ class swu():
                 eap_aka_decoded.append((attribute,data[position+4:position+20]))
             elif attribute in (AT_AUTS,):                
                 eap_aka_decoded.append((attribute,data[position+2:position+16]))
-            elif attribute in (AT_CHECKCODE,):               
-                if data[position+1] == 0:            
-                    eap_aka_decoded.append((attribute,struct.unpack("!H", data[position+2:position+4])[0]))
+            elif attribute in (AT_CHECKCODE,):
+                # RFC 4187 §10.13: length=1 (4 bytes total) is an empty checkcode;
+                # length=6 (24 bytes total) carries the 20-byte SHA-1 checkcode.
+                if attr_len == 1:
+                    eap_aka_decoded.append((attribute, b""))
                 else:
-                    eap_aka_decoded.append((attribute,data[position+4:position+24]))
+                    eap_aka_decoded.append((attribute, data[position+4:position+attr_len*4]))
             
             elif attribute in (AT_ENCR_DATA,):
-                eap_aka_decoded.append((attribute,data[position+4:position+4*data[position+1]]))
+                eap_aka_decoded.append((attribute,data[position+4:position+4*attr_len]))
 
             elif attribute in (AT_PADDING,):
-                eap_aka_decoded.append((attribute,data[position+2:position+4*data[position+1]]))
+                eap_aka_decoded.append((attribute,data[position+2:position+4*attr_len]))
             
-            position += data[position+1]*4
+            position += attr_len*4
         return eap_aka_decoded
         
 #######################################################################################################################
@@ -2342,7 +2607,11 @@ class swu():
  
  
  
-    def encode_payload_type_eap(self): 
+    def encode_payload_type_eap(self):
+        try:
+            swu_log("sending EAP: %s" % format_eap_summary(self.eap_payload_response))
+        except Exception:
+            pass
         return self.eap_payload_response
 
     def encode_payload_type_auth(self,auth_method): 
@@ -4392,9 +4661,123 @@ class swu():
             return DECODING_ERROR,'DECODING_ERROR'
 
 
+    def _send_eap_client_error_and_abort(self, reason, error_code=0):
+        """Send EAP-Response/AKA-Client-Error (RFC 4187 §9.4) and abort authentication."""
+        self.eap_payload_response = build_eap_aka_client_error(self.eap_identifier, error_code)
+        self.message_id_request += 1
+        packet = self.create_IKE_AUTH_EAP_IDENTITY()
+        swu_log("sending AKA-Client-Error(code=%d) and aborting: %s" % (error_code, reason))
+        self._send_request_await_response(packet)
+        return OTHER_ERROR, reason
+
+    def _prepare_aka_challenge_response(self, attrs, stage):
+        """Validate server AKA-Challenge AT_MAC / AT_CHECKCODE (RFC 4187 §9.4, §10.13, §10.15).
+
+        Returns None on success (with self.eap_payload_response populated) or an
+        (OTHER_ERROR, reason) tuple after sending AKA-Client-Error(0) on failure.
+        """
+        server_mac_ok = verify_eap_aka_mac(self._last_raw_eap, self.KAUT)
+        has_checkcode = any(a[0] == AT_CHECKCODE for a in attrs)
+        cc_status = verify_eap_aka_checkcode(attrs, self._aka_identity_packets)
+        has_result_ind = any(a[0] == AT_RESULT_IND for a in attrs)
+        resp_checkcode = (
+            compute_eap_aka_checkcode(self._aka_identity_packets)
+            if (has_checkcode and self._aka_identity_packets)
+            else None
+        )
+        swu_log(
+            "AKA-Challenge (%s): res_len=%d server_mac=%s server_checkcode=%s "
+            "echo_checkcode=%s echo_result_ind=%s"
+            % (
+                stage,
+                len(self.RES),
+                server_mac_ok,
+                cc_status,
+                resp_checkcode is not None,
+                has_result_ind,
+            )
+        )
+        if getattr(self, "_aka_notification_failed", False):
+            return self._send_eap_client_error_and_abort("EAP MESSAGE AFTER FAILURE NOTIFICATION")
+        if server_mac_ok is not True:
+            return self._send_eap_client_error_and_abort("EAP CHALLENGE MAC INVALID")
+        if cc_status == "mismatch":
+            return self._send_eap_client_error_and_abort("EAP CHALLENGE CHECKCODE MISMATCH")
+        self._aka_authenticated = True
+        self._protected_success_expected = has_result_ind
+        self._protected_success_received = False
+        self.eap_payload_response = build_eap_aka_challenge_response(
+            self.eap_identifier,
+            self.RES,
+            self.KAUT,
+            checkcode=resp_checkcode,
+            result_ind=has_result_ind,
+        )
+        return None
+
+    def _handle_aka_notification(self, eap_identifier, attrs, stage):
+        """Unified RFC 4187 §6.1 / §6.2 / §9.10 / §10.19 AKA-Notification handler for state_2 and state_3."""
+        self.eap_identifier = eap_identifier
+        notification = self.get_eap_aka_attribute_value(attrs, AT_NOTIFICATION)
+        if notification is None:
+            return self._send_eap_client_error_and_abort("EAP NOTIFICATION MISSING CODE")
+        is_success = bool(notification & 0x8000)
+        is_protected = not bool(notification & 0x4000)
+        k_aut = getattr(self, "KAUT", b"")
+        authenticated = getattr(self, "_aka_authenticated", False)
+        server_mac_ok = None
+        if not is_protected and authenticated:
+            swu_log(
+                "EAP AKA-Notification (%s): rejecting unprotected P=1 notification code=%d after AKA auth"
+                % (stage, notification)
+            )
+            return self._send_eap_client_error_and_abort("EAP NOTIFICATION UNPROTECTED AFTER AUTH")
+        if is_protected:
+            if not authenticated or not k_aut:
+                swu_log(
+                    "EAP AKA-Notification (%s): unexpected protected notification code=%d before AKA auth"
+                    % (stage, notification)
+                )
+                return self._send_eap_client_error_and_abort("EAP NOTIFICATION UNEXPECTED PROTECTED")
+            server_mac_ok = verify_eap_aka_mac(self._last_raw_eap, k_aut)
+        swu_log(
+            "EAP AKA-Notification (%s): code=%d success=%s protected=%s server_mac=%s"
+            % (stage, notification, is_success, is_protected, server_mac_ok)
+        )
+        if is_protected and server_mac_ok is not True:
+            return self._send_eap_client_error_and_abort("EAP NOTIFICATION MAC INVALID")
+        if is_success:
+            if (
+                not is_protected
+                or notification != 32768
+                or not authenticated
+                or not getattr(self, "_protected_success_expected", False)
+                or getattr(self, "_aka_notification_failed", False)
+            ):
+                return self._send_eap_client_error_and_abort("EAP NOTIFICATION INVALID SUCCESS")
+            self._protected_success_received = True
+            self.eap_payload_response = build_eap_aka_notification_response(
+                self.eap_identifier, notification, k_aut
+            )
+            return REPEAT_STATE, "AKA_Notification_Success"
+        self._aka_notification_failed = True
+        self.eap_payload_response = build_eap_aka_notification_response(
+            self.eap_identifier, notification, k_aut if is_protected else None
+        )
+        print("EAP AT_NOTIFICATION with ERROR " + str(notification))
+        if stage == "state_3":
+            return REPEAT_STATE, "General_Failure"
+        return REPEAT_STATE, "AKA_Notification(%d)" % notification
+
     def state_2(self, retry = False):
         self.message_id_request += 1
         if retry == False:
+            self._aka_identity_packets = []
+            self._aka_identity_ids = set()
+            self._aka_authenticated = False
+            self._protected_success_expected = False
+            self._protected_success_received = False
+            self._aka_notification_failed = False
             packet = self.create_IKE_AUTH()
         else:
             packet = self.create_IKE_AUTH_EAP_IDENTITY()
@@ -4433,6 +4816,11 @@ class swu():
 
                 elif i[0] == EAP:
                     eap_summary = 'code=%s type=%s' % (i[1][0], i[1][2] if len(i[1]) > 2 else '-')
+                    if getattr(self, "_aka_notification_failed", False):
+                        if i[1][0] in (EAP_FAILURE,):
+                            return OTHER_ERROR, 'EAP FAILURE'
+                        swu_log("rejecting EAP message in state_2 after AKA-Notification failure")
+                        return OTHER_ERROR, 'EAP MESSAGE AFTER FAILURE NOTIFICATION'
                     if i[1][0] in (EAP_REQUEST,) and i[1][2] == EAP_IDENTITY:
                         # Lebara UK's ePDG (234-87) opens with a bare RFC 3748
                         # EAP-Request/Identity before starting EAP-AKA (issue #43);
@@ -4461,9 +4849,16 @@ class swu():
                             ENCR_DATA =  self.get_eap_aka_attribute_value(i[1][4],AT_ENCR_DATA)
                            
                             self.eap_identifier = i[1][1]
-                                                     
+
+                            if i[1][3] == AKA_Challenge:
+                                if RAND is None or AUTN is None:
+                                    return self._send_eap_client_error_and_abort("EAP CHALLENGE MISSING RAND/AUTN")
+                            elif i[1][3] == AKA_Reauthentication:
+                                if VECTOR is None or ENCR_DATA is None:
+                                    return self._send_eap_client_error_and_abort("EAP REAUTH MISSING ENCR_DATA")
+
                             if (RAND is not None and AUTN is not None) or (VECTOR is not None and ENCR_DATA is not None):
-                                if RAND is not None and AUTN is not None:
+                                if i[1][3] == AKA_Challenge and RAND is not None and AUTN is not None:
                                     self.current_counter = None
                                     res,ck,ik = return_res_ck_ik(self.com_port,toHex(RAND),toHex(AUTN))
                                         
@@ -4484,15 +4879,30 @@ class swu():
                                         self.RES, CK, IK = fromHex(res), fromHex(ck), fromHex(ik)
                                         self.KENCR, self.KAUT, self.MSK, self.EMSK, self.MK = self.eap_keys_calculation(CK,IK)
 
-                                        # Calculate dynamic EAP payload with proper padding
-                                        eap_payload_response = self.build_eap_aka_response(self.eap_identifier, self.RES)
+                                        reject = self._prepare_aka_challenge_response(i[1][4], "state_2")
+                                        if reject is not None:
+                                            return reject
 
-                                        h = hmac.HMAC(self.KAUT,hashes.SHA1())
-                                        h.update(eap_payload_response)
-                                        hash = h.finalize()[0:16]
-                                        self.eap_payload_response = eap_payload_response[:-16] + hash
-                                    
-                                if VECTOR is not None and ENCR_DATA is not None:                                
+                                if VECTOR is not None and ENCR_DATA is not None:
+                                    reauth_checkcode = b""
+                                    if i[1][3] == AKA_Reauthentication:
+                                        reauth_mac_ok = verify_eap_aka_mac(
+                                            self._last_raw_eap, getattr(self, "KAUT", b"")
+                                        )
+                                        has_checkcode = any(a[0] == AT_CHECKCODE for a in i[1][4])
+                                        cc_status = verify_eap_aka_checkcode(i[1][4], self._aka_identity_packets)
+                                        swu_log(
+                                            "AKA-Reauthentication: server_mac=%s server_checkcode=%s"
+                                            % (reauth_mac_ok, cc_status)
+                                        )
+                                        if reauth_mac_ok is not True:
+                                            return self._send_eap_client_error_and_abort("EAP REAUTH MAC INVALID")
+                                        if cc_status == "mismatch":
+                                            return self._send_eap_client_error_and_abort("EAP REAUTH CHECKCODE MISMATCH")
+                                        if has_checkcode and self._aka_identity_packets:
+                                            reauth_checkcode = encode_eap_aka_checkcode_attr(
+                                                compute_eap_aka_checkcode(self._aka_identity_packets)
+                                            )
                                     cipher = Cipher(algorithms.AES(self.KENCR), modes.CBC(VECTOR))
                                     decryptor = cipher.decryptor()
                                     uncipher_data = decryptor.update(ENCR_DATA) + decryptor.finalize()
@@ -4500,35 +4910,38 @@ class swu():
                                     NEXT_REAUTH_ID = self.get_eap_aka_attribute_value(eap_attributes,AT_NEXT_REAUTH_ID)
                                     COUNTER = self.get_eap_aka_attribute_value(eap_attributes,AT_COUNTER)
                                     NONCE_S = self.get_eap_aka_attribute_value(eap_attributes,AT_NONCE_S)
-                                    
-                                    
-                                    
-                                    if NEXT_REAUTH_ID is not None: 
-                                        self.next_reauth_id = NEXT_REAUTH_ID.decode('utf-8')
-                                    else:
-                                        #should use permanent identity next 
-                                        self.next_reauth_id = None
-                                        
-                                        
-                                    if COUNTER is not None and NONCE_S is not None:
-                                        ERROR = False
-                                        if self.current_counter is None:
-                                            self.current_counter = COUNTER
+
+                                    if i[1][3] == AKA_Challenge:
+                                        if NEXT_REAUTH_ID is not None:
+                                            self.next_reauth_id = NEXT_REAUTH_ID.decode('utf-8')
                                         else:
-                                            if COUNTER > self.current_counter:
-                                                self.current_counter = COUNTER
-                                                
+                                            #should use permanent identity next
+                                            self.next_reauth_id = None
+                                    elif i[1][3] == AKA_Reauthentication:
+                                        if COUNTER is None or NONCE_S is None:
+                                            return self._send_eap_client_error_and_abort("EAP REAUTH MISSING COUNTER OR NONCE")
+
+                                        # RFC 4187 §5.1 / §5.5: on first fast re-authentication,
+                                        # counter MUST be >= 1; on subsequent ones it MUST be strictly
+                                        # greater than the previous counter. When too small, MUST NOT
+                                        # overwrite next_reauth_id, current_counter, or session keys.
+                                        if self.current_counter is None:
+                                            ERROR = (COUNTER < 1)
+                                        else:
+                                            ERROR = (COUNTER <= self.current_counter)
+
+                                        if not ERROR:
+                                            self.current_counter = COUNTER
+                                            if NEXT_REAUTH_ID is not None:
+                                                self.next_reauth_id = NEXT_REAUTH_ID.decode('utf-8')
                                             else:
-                                                #error: include AT_COUNTER_TOO_SMALL
-                                                ERROR = True
-                                                
-                                                                            
-                                        #XKEY' = SHA1(Identity|counter|NONCE_S| MK)
-                                        self.MSK, self.EMSK, self.XKEY = self.eap_keys_calculation_fast_reauth(COUNTER, NONCE_S)
-                                        
+                                                self.next_reauth_id = None
+                                            #XKEY' = SHA1(Identity|counter|NONCE_S| MK)
+                                            self.MSK, self.EMSK, self.XKEY = self.eap_keys_calculation_fast_reauth(COUNTER, NONCE_S)
+
                                         vector = self.return_random_bytes(16)
                                         at_iv = bytes([AT_IV]) + fromHex('050000') + vector
-                                        
+
                                         if ERROR == False:
                                             at_padding = bytes([AT_PADDING]) + fromHex('0300000000000000000000')
                                             at_counter = bytes([AT_COUNTER]) + b'\x01' + struct.pack('!H',COUNTER)
@@ -4536,21 +4949,27 @@ class swu():
                                         else:
                                             at_padding = bytes([AT_PADDING]) + fromHex('02000000000000')
                                             at_counter = bytes([AT_COUNTER]) + b'\x01' + struct.pack('!H',COUNTER)
-                                            at_counter_too_small = bytes([AT_COUNTER_TOO_SMALL]) + b'\x01\x00\x00' 
-                                            
-                                        cipher = Cipher(algorithms.AES(self.KENCR), modes.CBC(vector)) 
-                                        encryptor = cipher.encryptor()          
-                                        cipher_data = encryptor.update(at_counter + at_counter_too_small + at_padding) + encryptor.finalize()                                        
-                                        
+                                            at_counter_too_small = bytes([AT_COUNTER_TOO_SMALL]) + b'\x01\x00\x00'
+
+                                        cipher = Cipher(algorithms.AES(self.KENCR), modes.CBC(vector))
+                                        encryptor = cipher.encryptor()
+                                        cipher_data = encryptor.update(at_counter + at_counter_too_small + at_padding) + encryptor.finalize()
+
                                         at_encr_data = bytes([AT_ENCR_DATA]) + fromHex('050000') + cipher_data
-                                        length = struct.pack('!H',len(at_iv)+len(at_encr_data)+28)
-                                        
-                                        eap_payload_response = bytes([2]) + bytes([self.eap_identifier]) + length + fromHex('170d0000') + at_iv + at_encr_data + fromHex('0b050000' + 16*'00')
-   
+                                        length = struct.pack('!H', len(at_iv) + len(at_encr_data) + len(reauth_checkcode) + 28)
+
+                                        eap_payload_response = bytes([2]) + bytes([self.eap_identifier]) + length + fromHex('170d0000') + at_iv + at_encr_data + reauth_checkcode + fromHex('0b050000' + 16*'00')
+
                                         h = hmac.HMAC(self.KAUT,hashes.SHA1())
                                         h.update(eap_payload_response + NONCE_S)
-                                        hash = h.finalize()[0:16]  
+                                        hash = h.finalize()[0:16]
                                         self.eap_payload_response = eap_payload_response[:-16] + hash
+                                        # RFC 4187 §6.1: only mark authenticated when the server's
+                                        # MAC AND counter are valid; on AT_COUNTER_TOO_SMALL stay
+                                        # unauthenticated so the server must fall back to full auth.
+                                        self._aka_authenticated = (ERROR == False)
+                                        self._protected_success_expected = False
+                                        self._protected_success_received = False
                                     
                             else:
                                 return OTHER_ERROR,'NO RAND/AUTN IN EAP'
@@ -4580,7 +4999,22 @@ class swu():
                                 eap[3] = eap_length[1]
                                 self.eap_payload_response = bytes(eap)
 
+                                # RFC 4187 §10.13: record each AKA-Identity request/response round
+                                # once; retransmitted packets with the same EAP Identifier MUST NOT
+                                # be included multiple times in AT_CHECKCODE.
+                                if self.eap_identifier not in self._aka_identity_ids:
+                                    self._aka_identity_ids.add(self.eap_identifier)
+                                    if self._last_raw_eap:
+                                        self._aka_identity_packets.append(self._last_raw_eap)
+                                    self._aka_identity_packets.append(self.eap_payload_response)
+
                                 return REPEAT_STATE,'EAP IDENTITY REQUESTED'
+
+                        elif i[1][3] in (AKA_Notification,):
+                            return self._handle_aka_notification(i[1][1], i[1][4], "state_2")
+
+                    elif i[1][0] in (EAP_FAILURE,):
+                        return OTHER_ERROR, 'EAP FAILURE'
 
 
             if eap_received == True:
@@ -4601,7 +5035,8 @@ class swu():
             return TIMEOUT,'TIMEOUT'
 
         
-        eap_received = False
+        eap_success_ok = False
+        eap_summary = None
         if self.ike_decoded_header['exchange_type'] == IKE_AUTH and self.decoded_payload[0][0] == SK:
             print('received IKE_AUTH (2)')              
             for i in self.decoded_payload[0][1]:
@@ -4613,8 +5048,19 @@ class swu():
                         return OTHER_ERROR,str(i[1][1])
 
                 elif i[0] == EAP:
-                    eap_received = True
+                    eap_summary = 'code=%s type=%s' % (i[1][0], i[1][2] if len(i[1]) > 2 else '-')
+                    if getattr(self, "_aka_notification_failed", False):
+                        if i[1][0] in (EAP_FAILURE,):
+                            return OTHER_ERROR, 'EAP FAILURE'
+                        swu_log("rejecting EAP message in state_3 after AKA-Notification failure")
+                        return OTHER_ERROR, 'EAP MESSAGE AFTER FAILURE NOTIFICATION'
                     if i[1][0] in (EAP_SUCCESS,):
+                        if not getattr(self, "_aka_authenticated", False):
+                            swu_log("rejecting EAP-Success: AKA authentication has not completed")
+                            return OTHER_ERROR, "EAP SUCCESS BEFORE AKA AUTH"
+                        if getattr(self, "_protected_success_expected", False) and not getattr(self, "_protected_success_received", False):
+                            swu_log("rejecting EAP-Success: AT_RESULT_IND negotiated but no verified protected AKA-Notification(32768) received")
+                            return OTHER_ERROR, "EAP SUCCESS WITHOUT PROTECTED NOTIFICATION"
                     
                         hash = self.prf_function.get(self.negotiated_prf) 
                         h = hmac.HMAC(self.SK_PI,hash)
@@ -4628,7 +5074,8 @@ class swu():
                         hash_result = h.finalize() 
                         h = hmac.HMAC(hash_result,hash)
                         h.update(self.AUTH_SA_INIT_packet)
-                        self.AUTH_payload = h.finalize()                        
+                        self.AUTH_payload = h.finalize()
+                        eap_success_ok = True
                         
                     elif i[1][0] in (EAP_REQUEST,) and i[1][2] in (EAP_AKA,):
                         if i[1][3] in (AKA_Challenge,):
@@ -4641,8 +5088,11 @@ class swu():
                             ENCR_DATA =  self.get_eap_aka_attribute_value(i[1][4],AT_ENCR_DATA)
                            
                             self.eap_identifier = i[1][1]
-                                                     
-                            if (RAND is not None and AUTN is not None) or (VECTOR is not None and ENCR_DATA is not None):
+
+                            if RAND is None or AUTN is None:
+                                return self._send_eap_client_error_and_abort("EAP CHALLENGE MISSING RAND/AUTN")
+
+                            if RAND is not None and AUTN is not None:
                                 if RAND is not None and AUTN is not None:
                                     self.current_counter = None
                                     res,ck,ik = return_res_ck_ik(self.com_port,toHex(RAND),toHex(AUTN))
@@ -4654,14 +5104,10 @@ class swu():
 
                                     self.RES, CK, IK = fromHex(res), fromHex(ck), fromHex(ik)
                                     self.KENCR, self.KAUT, self.MSK, self.EMSK, self.MK = self.eap_keys_calculation(CK,IK)
-                                    
-                                    # Calculate dynamic EAP payload with proper padding
-                                    eap_payload_response = self.build_eap_aka_response(self.eap_identifier, self.RES)
-                                    
-                                    h = hmac.HMAC(self.KAUT,hashes.SHA1())
-                                    h.update(eap_payload_response)
-                                    hash = h.finalize()[0:16]  
-                                    self.eap_payload_response = eap_payload_response[:-16] + hash
+
+                                    reject = self._prepare_aka_challenge_response(i[1][4], "state_3")
+                                    if reject is not None:
+                                        return reject
                                 
                                 if VECTOR is not None and ENCR_DATA is not None:                                
                                     cipher = Cipher(algorithms.AES(self.KENCR), modes.CBC(VECTOR))
@@ -4682,14 +5128,9 @@ class swu():
 
 
                         elif i[1][3] in (AKA_Notification,):
-                            self.eap_identifier = i[1][1]
-                            
-                            NOTIFICATION = self.get_eap_aka_attribute_value(i[1][4],AT_NOTIFICATION)
-                            
-                            if NOTIFICATION < 32768: #error
-                                print('EAP AT_NOTIFICATION with ERROR ' + str(NOTIFICATION))
-                                self.eap_payload_response = bytes([2]) + bytes([self.eap_identifier]) + fromHex('0008170c0000') 
-                                return REPEAT_STATE, 'General_Failure'
+                            return self._handle_aka_notification(i[1][1], i[1][4], "state_3")
+                        else:
+                            return MANDATORY_INFORMATION_MISSING, 'UNHANDLED EAP PAYLOAD (code=%s type=%s subtype=%s)' % (i[1][0], i[1][2], i[1][3])
                      
                     elif i[1][0] in (EAP_FAILURE,):
                         return OTHER_ERROR,'EAP FAILURE'                     
@@ -4699,8 +5140,10 @@ class swu():
                         #check error
                         return MANDATORY_INFORMATION_MISSING,'NO RAND/AUTN IN EAP'
 
-            if eap_received == True:
-                return OK,''               
+            if eap_success_ok:
+                return OK,''
+            elif eap_summary is not None:
+                return MANDATORY_INFORMATION_MISSING,'UNHANDLED EAP PAYLOAD (%s)' % eap_summary
             else:
                 return MANDATORY_INFORMATION_MISSING,'NO EAP PAYLOAD RECEIVED'
         
@@ -5995,7 +6438,9 @@ class swu():
                     continue
 
                 if result in (REPEAT_STATE, OK):
-                    if result in (REPEAT_STATE,):
+                    _s2_repeats = 0
+                    while result in (REPEAT_STATE,) and _s2_repeats < 4:
+                        _s2_repeats += 1
                         print(self.errors.get(result),':',info)
                         print('\nSTATE 2 (repeat):\n---------------')
                         result,info = self.state_2(retry=True)
@@ -6008,7 +6453,9 @@ class swu():
                     continue
 
                 if result in (OK, REPEAT_STATE):
-                    if result in (REPEAT_STATE,):
+                    _s3_repeats = 0
+                    while result in (REPEAT_STATE,) and _s3_repeats < 4:
+                        _s3_repeats += 1
                         print(self.errors.get(result),':',info)
                         print('\nSTATE 3 (repeat):\n---------------')
                         result,info = self.state_3()

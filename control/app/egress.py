@@ -26,7 +26,7 @@ from copy import deepcopy
 from urllib.parse import unquote, urlsplit
 
 from . import config as cfg
-from .vowifi_support import unusable_epdg_address
+from .vowifi_support import epdg_fqdn, unusable_epdg_address
 from .egress_contract import current_status, socks_endpoint, proxy_fingerprint
 
 _HERE = os.path.dirname(__file__)
@@ -643,7 +643,7 @@ def epdg_for(inst: dict) -> str:
         return ""
     mcc = raw_mcc.zfill(3)
     mnc = raw_mnc.zfill(3)
-    return f"epdg.epc.mnc{mnc}.mcc{mcc}.pub.3gppnetwork.org"
+    return epdg_fqdn(mcc, mnc)
 
 
 def desired_document(instances: list[dict], settings: dict) -> dict:

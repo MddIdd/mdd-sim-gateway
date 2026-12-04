@@ -4,6 +4,14 @@ All notable changes follow Keep a Changelog and Semantic Versioning.
 
 ## [Unreleased]
 
+## [1.14.6] - 2026-12-05
+
+### Fixed
+
+- Added a 3 Hong Kong (454-03) profile for ePDG discovery, dual-stack tunnel negotiation and IMS access information, addressing tunnel failures and SIP registration rejection reported in #277. Explicit per-line settings take precedence.
+- Fixed EAP-AKA message verification, identity retransmissions, result notifications and fast reauthentication. Corrected SIP rejection codes and Security-Client header recording in VoWiFi diagnostics.
+- Shared carrier defaults across Control, Engine and remote overlays. Automatically provisioned lines now inherit profile changes, and operators can clear saved ePDG and IDr overrides during reprovisioning.
+
 ## [1.14.6-rc2] - 2026-12-03
 
 Pre-release candidate superseding v1.14.6-rc1 with full RFC 4187 EAP-AKA failure-path

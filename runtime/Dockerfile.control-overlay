@@ -56,6 +56,7 @@ COPY --from=lpac-build /docker-tools/docker /usr/local/bin/docker
 COPY --from=lpac-build /docker-tools/cli-plugins/docker-compose /usr/local/libexec/docker/cli-plugins/docker-compose
 COPY control/app/ /app/control/app/
 COPY control/run.py /app/control/run.py
+COPY engine/carrier_profiles.json /app/engine/carrier_profiles.json
 COPY host/mdd_update.py /app/host/mdd_update.py
 COPY host/mdd_container_update.py /app/host/mdd_container_update.py
 COPY webui/dist/ /app/webui/dist/

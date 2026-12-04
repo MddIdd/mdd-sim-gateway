@@ -4,7 +4,7 @@ import { useI18n } from '../i18n.jsx'
 
 const emptyInstance = () => ({
   id: '', name: '', imsi: '', mcc: '', mnc: '', imei: '', imeisv: '', pin: '', reader: '', proxy_country: '',
-  reader_index: 0, reader_port: '', msisdn: '', smsc: '', enabled: true, apn: 'ims', idr_mode: 'apn', cp_mode: 'auto',
+  reader_index: 0, reader_port: '', msisdn: '', smsc: '', enabled: true, apn: 'ims', epdg: '', idr_mode: 'auto', cp_mode: 'auto',
   sip: { webrtc: { enable: true } },
   debug: { asterisk: false, charon: false },
 })
@@ -343,8 +343,13 @@ export default function SimConfig({ instances, selected, refresh, cards, setSele
           </Field>
           {!creating && <Field label={t('Reader match')}><input className="mono" value={form.reader} onChange={(e) => upd({ reader: e.target.value })} placeholder="imsi:302..." /></Field>}
           <Field label="APN"><input className="mono" value={form.apn ?? 'ims'} onChange={(e) => upd({ apn: e.target.value })} placeholder="ims" /></Field>
+          <Field label={t('ePDG address')}>
+            <input className="mono" value={form.epdg ?? ''} onChange={(e) => upd({ epdg: e.target.value })}
+              placeholder={t('Automatic carrier default')} />
+          </Field>
           <Field label={t('ePDG identity (IDr)')}>
-            <select value={form.idr_mode ?? 'apn'} onChange={(e) => upd({ idr_mode: e.target.value })}>
+            <select value={form.idr_mode || 'auto'} onChange={(e) => upd({ idr_mode: e.target.value })}>
+              <option value="auto">{t('Automatic carrier default')}</option>
               <option value="apn">{t('Bare APN (default)')}</option>
               <option value="fqdn">APN-FQDN</option>
             </select>
@@ -366,6 +371,9 @@ export default function SimConfig({ instances, selected, refresh, cards, setSele
         <p className="u-note">{imeiReady
           ? t('The IMEI is inherited from this device’s Hardware settings.')
           : t('Set a 15-digit IMEI on the Hardware tab before starting VoWiFi.')}</p>
+        <div style={{ fontSize: 11, color: 'var(--text-mute)', marginTop: 4 }}>
+          {t('Leave ePDG address empty to use the carrier default. Set a custom hostname or IPv4 only when the carrier uses a non-standard ePDG.')}
+        </div>
         <div style={{ fontSize: 11, color: 'var(--text-mute)', marginTop: 4 }}>
           {t('IDr help')}
         </div>

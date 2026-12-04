@@ -237,19 +237,28 @@ class AutoProvisionTests(unittest.TestCase):
     @patch.object(main.egress, "publish")
     @patch.object(main.cfg, "upsert_instance")
     @patch.object(main, "_hardware_imei_for_card")
+    @patch.object(config, "internal_event_token", return_value="test-token")
     def test_giffgaff_draft_promotion_applies_carrier_profile(
-            self, hardware_imei, upsert, _publish):
+            self, _token, hardware_imei, upsert, _publish):
         draft = {**self.draft, "mcc": "234", "mnc": "10", "sip": {
-            "listen_addr": "0.0.0.0", "transport": "udp"}}
+            "listen_addr": "0.0.0.0", "transport": "udp",
+            "webrtc": {"enable": True, "password": "test-webrtc-password"}}}
         card = {**self.card, "mcc": "234", "mnc": "10"}
         hardware_imei.return_value = ("490154203237518", "test", "modem")
         upsert.side_effect = lambda value, **kwargs: value
 
         result = main._auto_promote_card_draft(draft, card, [card])
 
-        self.assertEqual(result["sip"]["access_type"], "wlan1")
-        self.assertTrue(result["sip"]["user_eq_phone"])
-        self.assertIn("country=GB", result["sip"]["pani"])
+        # Carrier SIP defaults are applied dynamically at render time rather than baked
+        # into persisted config.yaml, so future carrier_profiles.json updates reach auto lines.
+        self.assertNotIn("pani", result["sip"])
+        self.assertNotIn("access_type", result["sip"])
+        self.assertNotIn("user_eq_phone", result["sip"])
+
+        rendered = config.render_instance_json({**result, "ami_secret": "test-ami-secret"}, {})
+        self.assertEqual(rendered["sip"]["access_type"], "wlan1")
+        self.assertTrue(rendered["sip"]["user_eq_phone"])
+        self.assertIn("country=GB", rendered["sip"]["pani"])
 
 
 class HotplugDraftPromotionTests(unittest.IsolatedAsyncioTestCase):

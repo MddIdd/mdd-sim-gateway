@@ -14,7 +14,7 @@ import asyncio
 import socket
 
 from . import egress, engine
-from .vowifi_support import unusable_epdg_address
+from .vowifi_support import epdg_fqdn, unusable_epdg_address
 
 LABELS = {
     "STOPPED": "Stopped",
@@ -141,7 +141,7 @@ def classify_ike(iid: str) -> tuple[str, str]:
 async def compute(inst: dict, ami_client=None, runtime: dict | None = None) -> dict:
     iid = str(inst["id"])
     mcc, mnc = inst["mcc"], str(inst["mnc"]).zfill(3)
-    epdg = inst.get("epdg") or f"epdg.epc.mnc{mnc}.mcc{mcc}.pub.3gppnetwork.org"
+    epdg = inst.get("epdg") or epdg_fqdn(mcc, mnc)
 
     detail = {"msisdn": inst.get("msisdn") or None, "smsc": inst.get("smsc") or None,
               "iccid": inst.get("iccid") or None, "epdg_fqdn": epdg}

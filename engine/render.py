@@ -234,12 +234,58 @@ def sanitize_uri_params(value):
     return ";".join(kept)[:MAX_URI_PARAMS_LEN].rstrip(";")
 
 
+# Single source of truth for non-standard carrier ePDGs: engine/carrier_profiles.json,
+# copied into the Engine image at /opt/mdd-sim-gateway/carrier_profiles.json and into
+# Control at /app/engine/carrier_profiles.json. Never maintain a second hardcoded table here.
+INSTALLED_CARRIER_PROFILES_PATH = "/opt/mdd-sim-gateway/carrier_profiles.json"
+
+
+def _carrier_profiles_path():
+    override = os.environ.get("MDD_CARRIER_PROFILES", "").strip()
+    if override:
+        return override
+    sibling = os.path.join(os.path.dirname(os.path.abspath(__file__)), "carrier_profiles.json")
+    if os.path.isfile(sibling):
+        return sibling
+    return INSTALLED_CARRIER_PROFILES_PATH
+
+
+def load_carrier_epdg_overrides(path=None):
+    target = path or _carrier_profiles_path()
+    if not target or not os.path.isfile(target):
+        return {}
+    try:
+        with open(target, encoding="utf-8") as handle:
+            raw = json.load(handle)
+        out = {}
+        for key, entry in (raw.get("profiles") or {}).items():
+            if not isinstance(key, str) or "-" not in key or not isinstance(entry, dict):
+                continue
+            epdg = str(entry.get("epdg") or "").strip().lower().rstrip(".")
+            if epdg:
+                mcc, mnc = key.split("-", 1)
+                out[(mcc.zfill(3), mnc.zfill(3))] = epdg
+        return out
+    except Exception:
+        return {}
+
+
+CARRIER_EPDG_OVERRIDES = load_carrier_epdg_overrides()
+
+
+def default_epdg_fqdn(mcc, mnc):
+    mcc3 = str(mcc).zfill(3)
+    mnc3 = str(mnc).zfill(3)
+    overrides = load_carrier_epdg_overrides()
+    return overrides.get((mcc3, mnc3)) or f"epdg.epc.mnc{mnc3}.mcc{mcc3}.pub.3gppnetwork.org"
+
+
 def build_context(cfg):
     mcc = str(cfg["mcc"])
     mnc = str(cfg["mnc"]).zfill(3)
     imsi = str(cfg["imsi"])
     realm = cfg.get("realm") or f"ims.mnc{mnc}.mcc{mcc}.3gppnetwork.org"
-    epdg = cfg.get("epdg") or f"epdg.epc.mnc{mnc}.mcc{mcc}.pub.3gppnetwork.org"
+    epdg = cfg.get("epdg") or default_epdg_fqdn(mcc, mnc)
     nai = f"0{imsi}@nai.epc.mnc{mnc}.mcc{mcc}.3gppnetwork.org"
     # P-CSCF: explicit config wins; else a discovered address exported by entrypoint.
     pcscf = cfg.get("pcscf", "")

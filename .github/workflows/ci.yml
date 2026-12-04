@@ -58,6 +58,9 @@ jobs:
           cache: npm
           cache-dependency-path: webui/package-lock.json
       - run: npm ci
+      # A JSX build accepts references to identifiers that no longer exist; v1.14.4 shipped
+      # one and the console went blank on first render. Fail on undefined identifiers here.
+      - run: npm run lint
       - run: npm run build
       # npm audit calls the public registry, which intermittently returns 503 from its audit
       # endpoint. A transient registry outage must not fail CI, but a real high-severity

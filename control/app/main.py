@@ -4354,14 +4354,13 @@ async def api_provision(body: dict):
         "msisdn": body.get("msisdn", ""),
         "msisdn_source": "manual" if str(body.get("msisdn") or "").strip() else "",
         "enabled": True, "sip": sip,
-        # APN + ePDG identity (IDr) encoding for the SWu tunnel. Explicit idr_mode overrides
-        # ('apn' or 'fqdn') are stored; omitted/'auto' resolves via carrier_profiles -> 'apn'.
+        # APN + ePDG identity (IDr) encoding for the SWu tunnel. Pass explicit keys through
+        # to upsert_instance so sending idr_mode='auto'/'' (or epdg='') clears an existing
+        # override, while omitting the key preserves any stored value on re-provision.
         "apn": cfg.normalize_apn(body.get("apn", "")),
-        **({"idr_mode": cfg.normalize_idr_mode_override(body.get("idr_mode", ""))}
-           if cfg.normalize_idr_mode_override(body.get("idr_mode", "")) else {}),
+        **({"idr_mode": body.get("idr_mode", "")} if "idr_mode" in body else {}),
         "cp_mode": cfg.normalize_cp_mode(body.get("cp_mode", "")),
-        **({"epdg": cfg.normalize_epdg(body.get("epdg", ""))}
-           if cfg.normalize_epdg(body.get("epdg", "")) else {}),
+        **({"epdg": body.get("epdg", "")} if "epdg" in body else {}),
         # Full Asterisk debug writes SIP identities and authentication headers to the container
         # log. Nothing the control plane does needs it: the line number is read from the
         # identity Asterisk announces for its own registrations.

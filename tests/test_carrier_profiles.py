@@ -1,4 +1,5 @@
 """Declarative carrier profiles (engine/carrier_profiles.json), 3HK defaults, and diagnostic regressions."""
+import asyncio
 import importlib.util
 import json
 import re
@@ -7,7 +8,8 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 from control.app import carrier_profiles, config, engine, main, vowifi_support
 
@@ -48,10 +50,46 @@ class CarrierProfilesSchemaTests(unittest.TestCase):
             ("engine/Dockerfile", "COPY carrier_profiles.json /opt/mdd-sim-gateway/carrier_profiles.json"),
             ("engine/Dockerfile.overlay", "COPY carrier_profiles.json /opt/mdd-sim-gateway/carrier_profiles.json"),
             ("control/Dockerfile", "COPY engine/carrier_profiles.json /app/engine/carrier_profiles.json"),
+            ("runtime/Dockerfile.control-overlay", "COPY engine/carrier_profiles.json /app/engine/carrier_profiles.json"),
             ("tools/engine-fingerprint.sh", "carrier_profiles.json"),
         ):
             text = (REPO_ROOT / rel).read_text(encoding="utf-8")
             self.assertIn(needle, text, f"missing carrier_profiles.json wiring in {rel}")
+
+    def test_remote_overlay_builders_include_every_dockerfile_copy_source(self):
+        def copy_sources(dockerfile_rel):
+            sources = []
+            for raw in (REPO_ROOT / dockerfile_rel).read_text(encoding="utf-8").splitlines():
+                line = raw.strip()
+                if not line.startswith("COPY ") or "--from=" in line:
+                    continue
+                src = line.split()[1].rstrip("/")
+                sources.append(src)
+            return sources
+
+        control_script = (REPO_ROOT / "tools" / "container-runtime" / "build_remote_control.py").read_text(
+            encoding="utf-8"
+        )
+        for src in copy_sources("runtime/Dockerfile.control-overlay"):
+            self.assertIn(
+                f'"{src}"',
+                control_script,
+                f"build_remote_control.py tar archive is missing COPY source {src!r}",
+            )
+
+        engine_spec = importlib.util.spec_from_file_location(
+            "build_remote_engine_test",
+            REPO_ROOT / "tools" / "container-runtime" / "build_remote_engine.py",
+        )
+        engine_mod = importlib.util.module_from_spec(engine_spec)
+        engine_spec.loader.exec_module(engine_mod)
+        archived_engine = set(engine_mod.ENGINE_FILES)
+        for src in copy_sources("engine/Dockerfile.overlay"):
+            self.assertIn(
+                src,
+                archived_engine,
+                f"build_remote_engine.py ENGINE_FILES is missing COPY source {src!r}",
+            )
 
     def test_installed_engine_layout_reads_single_json_without_hardcoded_fallback(self):
         # Simulate the built container layout: /usr/local/bin/render.py reading
@@ -264,6 +302,65 @@ class ProfileUpgradeAndIdrModeTests(unittest.TestCase):
                     self.assertNotIn("idr_mode", cleared)
             finally:
                 carrier_profiles._load_cached.cache_clear()
+
+    @patch.object(config, "internal_event_token", return_value="test-token")
+    def test_api_provision_explicit_auto_clears_stored_idr_mode_while_omitted_preserves_it(self, _token):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "data"
+            config_yaml = data_dir / "config.yaml"
+            card = SimpleNamespace(
+                error="",
+                pin_tries=3,
+                imsi="001010000000008",
+                mcc="454",
+                mnc="003",
+                iccid="89001010000000000008",
+                smsc="+85290000000",
+                reader="USB Reader 0",
+                reader_port="1-1",
+                spn="3",
+                gid1="",
+                gid2="",
+            )
+
+            with patch.object(config, "DATA_DIR", str(data_dir)), \
+                    patch.object(config, "CONFIG_PATH", str(config_yaml)), \
+                    patch.object(main, "_resolve_reader_index", return_value=0), \
+                    patch.object(main.sim, "list_readers", return_value=["USB Reader 0"]), \
+                    patch.object(main.sim, "read_card", return_value=card), \
+                    patch.object(main.hub, "cards_list", return_value=[]), \
+                    patch.object(main.hub, "drop_ami", new=AsyncMock()), \
+                    patch.object(main.hub, "broadcast", new=AsyncMock()), \
+                    patch.object(main.hub, "reset_health"), \
+                    patch.object(main, "_hardware_imei_for_card", return_value=("490154203237518", "hw1", "reader")), \
+                    patch.object(main, "_start_engine_checked"), \
+                    patch.object(main, "_refresh_card_matches"), \
+                    patch.object(main, "_client_cards", return_value=[]):
+                # Seed an existing 3HK line with stored idr_mode='fqdn'.
+                config.upsert_instance({
+                    "id": "8",
+                    "name": "3HK",
+                    "mcc": "454",
+                    "mnc": "003",
+                    "imsi": card.imsi,
+                    "iccid": card.iccid,
+                    "idr_mode": "fqdn",
+                    "sip": {"webrtc": {"enable": True}},
+                })
+
+                # Re-provision omitting idr_mode -> preserves stored 'fqdn'.
+                res_omitted = asyncio.run(main.api_provision({"id": "8", "reader_index": 0}))
+                self.assertEqual(res_omitted["instance"].get("idr_mode"), "fqdn")
+                reloaded_omitted = config.get_instance("8")
+                self.assertEqual(reloaded_omitted.get("idr_mode"), "fqdn")
+                self.assertEqual(config.render_instance_json(reloaded_omitted, {})["idr_mode"], "fqdn")
+
+                # Re-provision with explicit idr_mode='auto' -> clears stored 'fqdn' back to auto ('apn').
+                res_auto = asyncio.run(main.api_provision({"id": "8", "reader_index": 0, "idr_mode": "auto"}))
+                self.assertNotIn("idr_mode", res_auto["instance"])
+                reloaded_auto = config.get_instance("8")
+                self.assertNotIn("idr_mode", reloaded_auto)
+                self.assertEqual(config.render_instance_json(reloaded_auto, {})["idr_mode"], "apn")
 
 
 class DiagnosticRegressionTests(unittest.TestCase):

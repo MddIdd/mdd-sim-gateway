@@ -31,6 +31,7 @@ from fastapi.responses import JSONResponse, FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette import formparsers as starlette_formparsers
 
+from . import engine_retirement
 from . import config as cfg
 from . import (store, engine, status as status_mod, sim, card, notify_push, lpa, auth,
                estkme, usbreader, egress, device_state, operations, update_check, cellular_sms,
@@ -661,8 +662,19 @@ PCSC_MAINTENANCE_WINDOW_SECONDS = 45
 
 
 def _start_engine_checked(inst: dict, settings: dict, dev_mounts: bool = False,
-                          reason: str = "manual"):
+                          reason: str = "manual", recovery_health=None):
     """Translate fail-closed egress errors into an actionable API response."""
+    iid = str(inst["id"])
+    with engine_retirement.line_lock(engine.DATA_DIR, iid):
+        expected = None
+        if recovery_health is not None:
+            if hub.health.get(iid) is not recovery_health:
+                raise engine_retirement.RetirementError("Recovery was superseded.")
+            expected = recovery_health.get("frozen_container_id") or ""
+        return _start_bound_engine_locked(inst, settings, dev_mounts, reason, expected)
+
+
+def _start_bound_engine_locked(inst, settings, dev_mounts, reason, expected):
     if not cfg.line_allowed(str(inst.get("id") or "")):
         raise HTTPException(409, {
             "code": "line_limit",
@@ -698,7 +710,8 @@ def _start_engine_checked(inst: dict, settings: dict, dev_mounts: bool = False,
         # A restart begins a new healthy stretch; the old one says nothing about the exit
         # this container will end up using.
         hub.ok_since.pop(str(inst.get("id") or ""), None)
-        return engine.start(inst, settings, dev_mounts=dev_mounts, reason=reason)
+        return engine.start_locked(inst, settings, dev_mounts=dev_mounts, reason=reason,
+                                   expected_container_id=expected)
     except egress.EpdgPlaceholderError as exc:
         # Carrier-side and permanent: not egress_unavailable, so recovery never probes or
         # fails over the exit for it (see _auto_recover_instance). No container was created,
@@ -2843,12 +2856,16 @@ def _recovery_failure_code(exc: Exception) -> str:
         code = str(detail.get("code") or "")
         if engine.valid_lifecycle_reason(code):
             return code
+    if isinstance(exc, engine_retirement.RetirementError):
+        return "shutdown_pending"
     if isinstance(exc, egress.EgressError):
         return "egress_unavailable"
     return "engine_start_failed"
 
 
-async def _auto_recover_instance(iid: str, inst: dict, delay: int):
+async def _auto_recover_instance(iid: str, inst: dict, delay: int, expected_health=None):
+    if expected_health is not None and hub.health.get(str(iid)) is not expected_health:
+        return
     h = hub.health_for(iid)
     try:
         allowed, blocked_reason = _line_auto_start_allowed(inst)
@@ -2904,12 +2921,16 @@ async def _auto_recover_instance(iid: str, inst: dict, delay: int):
         hub.status_cache[str(iid)] = recovering
         hub.status_sampled_at[str(iid)] = time.monotonic()
         await hub.broadcast({"type": "status", "instance": str(iid), **recovering})
+        if hub.health.get(str(iid)) is not h:
+            return
         await asyncio.to_thread(
             _start_engine_checked, inst, cfg.get_settings(),
             os.environ.get("MDD_DEV_MOUNTS", "") == "1",
             # Records why the health policy gave up on the previous container, so the captured
             # snapshot explains itself without cross-referencing the journal.
-            f"auto-recover:{h.get('frozen_code') or 'unhealthy'}")
+            f"auto-recover:{h.get('frozen_code') or 'unhealthy'}", recovery_health=h)
+        if hub.health.get(str(iid)) is not h:
+            return
         recovered_reason = h.get("frozen_code") or "unhealthy"
         hub.reset_health(iid, None)
         _record_lifecycle(iid, "recovery_succeeded", recovered_reason, card_present=True)
@@ -2921,6 +2942,8 @@ async def _auto_recover_instance(iid: str, inst: dict, delay: int):
         hub.status_sampled_at[str(iid)] = time.monotonic()
         await hub.broadcast({"type": "status", "instance": str(iid), **starting})
     except Exception as exc:
+        if hub.health.get(str(iid)) is not h:
+            return
         h["auto_retrying"] = False
         h["next_retry_at"] = time.monotonic() + delay
         h["frozen_reason"] = str(getattr(exc, "detail", exc))
@@ -2965,6 +2988,22 @@ async def _auto_recover_instance(iid: str, inst: dict, delay: int):
             imei_source_matches=source_matches)
 
 
+async def _retire_unhealthy(iid, inst, health, reason, container_id):
+    if not container_id or hub.health.get(str(iid)) is not health:
+        return
+    health["frozen_container_id"] = container_id
+    health["retiring"] = True
+    try:
+        await asyncio.to_thread(engine.capture_and_stop, iid, inst, reason, container_id)
+    except Exception as exc:
+        log.warning("line %s shutdown pending: %s", iid, type(exc).__name__)
+        if hub.health.get(str(iid)) is health:
+            health["frozen_reason"] = "Engine shutdown is incomplete; the existing line is retained."
+            _record_lifecycle(iid, "recovery_blocked", "shutdown_pending")
+    finally:
+        health["retiring"] = False
+
+
 def apply_health(iid, inst, st, container_id: str | None = None):
     """Overlay bounded auto-retry state. After max attempts of continuous failure (with the
     SIM still present) the engine is stopped and the status frozen to ERROR + reason, until
@@ -2998,9 +3037,9 @@ def apply_health(iid, inst, st, container_id: str | None = None):
         # cooldown so a brief carrier rejection never leaves WiFi Calling stopped forever.
         if (h.get("frozen_code") not in {"pin_wrong", "pin_blocked", "pin_required"}
                 and time.monotonic() >= (h.get("next_retry_at") or float("inf"))
-                and not h.get("auto_retrying")):
+                and not h.get("auto_retrying") and not h.get("retiring")):
             h["auto_retrying"] = True
-            asyncio.create_task(_auto_recover_instance(iid, inst, max(60, rint * 4)))
+            asyncio.create_task(_auto_recover_instance(iid, inst, max(60, rint * 4), h))
         return _frozen(h, st, rmax)
     if state == "STOPPED":
         st["retry"] = {"count": 0, "max": rmax}
@@ -3020,9 +3059,7 @@ def apply_health(iid, inst, st, container_id: str | None = None):
         h["next_retry_at"] = None
         _record_lifecycle(iid, "recovery_cancelled", egress.EPDG_PLACEHOLDER,
                           retry_count=h.get("retry_count"), card_present=True)
-        asyncio.create_task(asyncio.to_thread(
-            engine.capture_and_stop, iid, inst, f"health-freeze:{egress.EPDG_PLACEHOLDER}",
-            container_id))
+        asyncio.create_task(_retire_unhealthy(iid, inst, h, f"health-freeze:{egress.EPDG_PLACEHOLDER}", container_id))
         asyncio.create_task(hub.drop_ami(str(iid)))
         return _frozen(h, st, rmax)
     if state == "EPDG_UNRESOLVED":
@@ -3036,9 +3073,7 @@ def apply_health(iid, inst, st, container_id: str | None = None):
             h["next_retry_at"] = None
             _record_lifecycle(iid, "recovery_cancelled", "carrier_unsupported",
                               retry_count=h.get("retry_count"), card_present=True)
-            asyncio.create_task(asyncio.to_thread(
-                engine.capture_and_stop, iid, inst, "health-freeze:carrier_unsupported",
-                container_id))
+            asyncio.create_task(_retire_unhealthy(iid, inst, h, "health-freeze:carrier_unsupported", container_id))
             asyncio.create_task(hub.drop_ami(str(iid)))
             return _frozen(h, st, rmax)
     if state == "PIN_PROBLEM":
@@ -3074,10 +3109,24 @@ def apply_health(iid, inst, st, container_id: str | None = None):
     # we bound the total time and then give up.
     if h["fail_start"] is None:
         h["fail_start"] = now
+        h.pop("tunnel_loss_generation", None)
+    detail = st.get("detail") or {}
+    if (state == "TUNNEL_DOWN" and detail.get("ike_state") == "DOWN" and container_id
+            and detail.get("ike_terminal_reason") in {"rekey_timeout", "ike_rekey_timeout",
+                                                      "rekey_send_error", "ike_rekey_send_error",
+                                                      "liveness_timeout"}):
+        h["tunnel_loss_generation"] = container_id
     elapsed = now - h["fail_start"]
     count = min(rmax, int(elapsed // rint) + 1)
     h["retry_count"] = count
-    if elapsed >= rmax * rint:
+    budget = rmax * rint
+    if (container_id and h.get("tunnel_loss_generation") == container_id
+            and ((state == "TUNNEL_DOWN" and detail.get("ike_state") == "CONNECTING")
+                 or (st.get("reason_code") == "registering" and detail.get("pcscf")))):
+        # Only a new attach or IMS registration following this engine's observed tunnel
+        # loss earns time. All retries share this same deadline from the original failure.
+        budget += min(45, rmax * rint)
+    if elapsed >= budget:
         h["frozen_code"] = st["reason_code"]
         h["frozen_reason"] = st["reason"]
         # A connected tunnel with an unresponsive IMS/P-CSCF is commonly one bad carrier
@@ -3093,9 +3142,7 @@ def apply_health(iid, inst, st, container_id: str | None = None):
         # Capture before removal, off the event loop: reading the container's logs and asking
         # Asterisk for its registration state both block, and the cooldown leaves ample time
         # before the rebuild. Any failure here still leaves the container for stop() to remove.
-        asyncio.create_task(asyncio.to_thread(
-            engine.capture_and_stop, iid, inst, f"health-freeze:{st['reason_code']}",
-            container_id))
+        asyncio.create_task(_retire_unhealthy(iid, inst, h, f"health-freeze:{st['reason_code']}", container_id))
         # Giving up on a line is a signal that its exit node may be the problem — but only
         # when the line never worked on it. A node that carried a registered line for a long
         # time and then broke is being blamed for something else (a carrier-side problem, or
@@ -3239,6 +3286,13 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="MDD Sim Gateway", lifespan=lifespan)
+
+
+@app.exception_handler(engine_retirement.RetirementError)
+async def engine_shutdown_pending(request, exc):
+    return JSONResponse({"detail": {"code": "shutdown_pending", "message": str(exc)}},
+                        status_code=409)
+
 
 # Authentication for every API request and WebSocket handshake; see gate.py.
 app.add_middleware(gate.Gate)
@@ -6186,40 +6240,41 @@ async def api_instance_delete(iid: str, delete_history: bool = True, confirm_id:
     """
     if str(confirm_id) != str(iid):
         raise HTTPException(400, "confirm_id must exactly match the SIM line id")
-    inst = cfg.get_instance(iid)
-    if not inst:
-        raise HTTPException(404, "no such instance")
-    inserted = any(card_info.get("present") and (
-        str(card_info.get("matched") or "") == str(iid)
-        or (inst.get("iccid") and str(card_info.get("iccid") or "") == str(inst["iccid"])))
-        for card_info in hub.cards_list())
-    # Old migrations could leave two records for the same ICCID. Deleting one must not pause
-    # or strand the surviving line that should take ownership of the still-inserted SIM.
-    replacements = [item for item in cfg.list_instances()
-                    if str(item.get("id")) != str(iid)
-                    and inst.get("iccid")
-                    and str(item.get("iccid") or "") == str(inst.get("iccid"))]
-    if inserted and inst.get("iccid") and not replacements:
-        await asyncio.to_thread(cfg.suppress_card_until_removal, inst["iccid"])
-    await asyncio.to_thread(engine.stop, iid)
-    await hub.drop_ami(iid)
-    hub.status_cache.pop(str(iid), None)
-    hub.status_sampled_at.pop(str(iid), None)
-    hub.health.pop(str(iid), None)
-    hub._msisdn_tries.pop(str(iid), None)
-    cfg.delete_instance(iid)
-    await asyncio.to_thread(engine.delete_instance_data, iid)
-    deleted_messages = deleted_calls = 0
-    if delete_history:
-        deleted_messages, deleted_calls = await asyncio.gather(
-            asyncio.to_thread(store.clear_messages, iid),
-            asyncio.to_thread(store.clear_calls, iid))
-    # Line ids are reused by the next created line, so its connectivity timeline always goes
-    # with the line it describes — a new SIM must never inherit another SIM's outages.
-    _line_state_written.pop(str(iid), None)
-    _line_registered_written.pop(str(iid), None)
-    await asyncio.to_thread(store.clear_line_states, iid)
-    await asyncio.to_thread(store.clear_allowance_data, iid)
+    with engine_retirement.line_lock(engine.DATA_DIR, iid):
+        inst = cfg.get_instance(iid)
+        if not inst:
+            raise HTTPException(404, "no such instance")
+        inserted = any(card_info.get("present") and (
+            str(card_info.get("matched") or "") == str(iid)
+            or (inst.get("iccid") and str(card_info.get("iccid") or "") == str(inst["iccid"])))
+            for card_info in hub.cards_list())
+        # Old migrations could leave two records for the same ICCID. Deleting one must not pause
+        # or strand the surviving line that should take ownership of the still-inserted SIM.
+        replacements = [item for item in cfg.list_instances()
+                        if str(item.get("id")) != str(iid)
+                        and inst.get("iccid")
+                        and str(item.get("iccid") or "") == str(inst.get("iccid"))]
+        await asyncio.to_thread(engine._stop_locked, iid)
+        if inserted and inst.get("iccid") and not replacements:
+            await asyncio.to_thread(cfg.suppress_card_until_removal, inst["iccid"])
+        await hub.drop_ami(iid)
+        hub.status_cache.pop(str(iid), None)
+        hub.status_sampled_at.pop(str(iid), None)
+        hub.health.pop(str(iid), None)
+        hub._msisdn_tries.pop(str(iid), None)
+        cfg.delete_instance(iid)
+        await asyncio.to_thread(engine.delete_instance_data, iid)
+        deleted_messages = deleted_calls = 0
+        if delete_history:
+            deleted_messages, deleted_calls = await asyncio.gather(
+                asyncio.to_thread(store.clear_messages, iid),
+                asyncio.to_thread(store.clear_calls, iid))
+        # Line ids are reused by the next created line, so its connectivity timeline always goes
+        # with the line it describes — a new SIM must never inherit another SIM's outages.
+        _line_state_written.pop(str(iid), None)
+        _line_registered_written.pop(str(iid), None)
+        await asyncio.to_thread(store.clear_line_states, iid)
+        await asyncio.to_thread(store.clear_allowance_data, iid)
     _refresh_card_matches()
     if inserted and replacements:
         replacement = next((item for item in replacements if item.get("enabled", True)), None)

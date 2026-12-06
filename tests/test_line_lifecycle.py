@@ -109,7 +109,7 @@ class LineDeleteApiTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(main.cfg, "get_instance", return_value=inst), \
                 patch.object(main.hub, "cards_list", return_value=[card]), \
                 patch.object(main.cfg, "suppress_card_until_removal") as suppress, \
-                patch.object(main.engine, "stop"), \
+                patch.object(main.engine, "_stop_locked"), \
                 patch.object(main.hub, "drop_ami", new=AsyncMock()), \
                 patch.object(main.cfg, "delete_instance") as delete_config, \
                 patch.object(main.engine, "delete_instance_data") as delete_data, \
@@ -132,7 +132,7 @@ class LineDeleteApiTests(unittest.IsolatedAsyncioTestCase):
         inst = {"id": "1", "iccid": ""}
         with patch.object(main.cfg, "get_instance", return_value=inst), \
                 patch.object(main.hub, "cards_list", return_value=[]), \
-                patch.object(main.engine, "stop"), \
+                patch.object(main.engine, "_stop_locked"), \
                 patch.object(main.hub, "drop_ami", new=AsyncMock()), \
                 patch.object(main.cfg, "delete_instance"), \
                 patch.object(main.engine, "delete_instance_data"), \
@@ -152,6 +152,23 @@ class LineDeleteApiTests(unittest.IsolatedAsyncioTestCase):
             await main.api_instance_delete("line-2", confirm_id="line-1")
         self.assertEqual(raised.exception.status_code, 400)
 
+    async def test_incomplete_shutdown_preserves_config_files_history_and_sim(self):
+        inst = {"id": "retained", "iccid": "test-card"}
+        card = {"present": True, "matched": "retained", "iccid": "test-card"}
+        with tempfile.TemporaryDirectory() as data, patch.object(engine, "DATA_DIR", data), \
+                patch.object(main.cfg, "get_instance", return_value=inst), \
+                patch.object(main.cfg, "list_instances", return_value=[inst]), \
+                patch.object(main.hub, "cards_list", return_value=[card]), \
+                patch.object(engine, "_stop_locked", side_effect=main.engine_retirement.RetirementError("pending")), \
+                patch.object(main.cfg, "suppress_card_until_removal") as suppress, \
+                patch.object(main.cfg, "delete_instance") as config_delete, \
+                patch.object(engine, "delete_instance_data") as data_delete, \
+                patch.object(main.store, "clear_messages") as history:
+            with self.assertRaises(main.engine_retirement.RetirementError):
+                await main.api_instance_delete("retained", confirm_id="retained")
+            for operation in (suppress, config_delete, data_delete, history):
+                operation.assert_not_called()
+
     async def test_delete_duplicate_line_starts_surviving_owner(self):
         inst = {"id": "old", "iccid": "same-card"}
         replacement = {"id": "2", "iccid": "same-card", "enabled": True}
@@ -160,7 +177,7 @@ class LineDeleteApiTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(main.cfg, "list_instances", return_value=[inst, replacement]), \
                 patch.object(main.hub, "cards_list", return_value=[card]), \
                 patch.object(main.cfg, "suppress_card_until_removal") as suppress, \
-                patch.object(main.engine, "stop"), \
+                patch.object(main.engine, "_stop_locked"), \
                 patch.object(main.hub, "drop_ami", new=AsyncMock()), \
                 patch.object(main.cfg, "delete_instance"), \
                 patch.object(main.engine, "delete_instance_data"), \
@@ -404,9 +421,6 @@ class OfflineDeviceStatusTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(main._status_poll_delay(instances), main.STATUS_POLL_FAST_SECONDS)
         main.hub.status_cache.pop("starting", None)
 
-    async def test_ims_rejection_uses_retry_budget_before_cooldown_rebuild(self):
-        main.hub.health.pop("3", None)
-
     async def test_unanswered_ims_with_no_call_uses_generation_safe_fast_recovery(self):
         iid = "fast-unanswered"
         main.hub.reset_health(iid)
@@ -437,6 +451,30 @@ class OfflineDeviceStatusTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(main.hub.reg_unanswered_recovery_at[iid], started)
         main.hub.reset_health(iid)
         main.hub.reg_unanswered_recovery_at.pop(iid, None)
+
+    async def test_health_sample_without_container_id_cannot_retire_a_line(self):
+        iid = "unidentified"
+        with patch.object(main.engine, "capture_and_stop") as retire:
+            await main._retire_unhealthy(iid, {"id": iid}, main.hub.health_for(iid), "timeout", None)
+        retire.assert_not_called()
+        main.hub.health.pop(iid, None)
+
+    async def test_progressing_tunnel_gets_one_bounded_window_on_its_own_generation(self):
+        iid = "same-tunnel"
+        inst = {"id": iid, "enabled": True, "retry": {"max": 3, "interval": 40}}
+        down = {"state": "TUNNEL_DOWN", "reason_code": "tunnel_child_rekey_timeout", "reason": "timeout",
+                "detail": {"ike_state": "DOWN", "ike_terminal_reason": "rekey_timeout"}}
+        reconnect = dict(down, detail={"ike_state": "CONNECTING"})
+        with patch.object(main, "_judge_exit_failure", return_value=main.failover.HOLD), \
+                patch.object(main.engine, "capture_and_stop"), patch.object(main.hub, "drop_ami", new=AsyncMock()):
+            for generation, late, frozen in (("same", 121, False), ("same", 166, True), ("other", 121, True)):
+                main.hub.reset_health(iid)
+                main.apply_health(iid, inst, down, "same")
+                main.hub.health_for(iid)["fail_start"] -= late
+                result = main.apply_health(iid, inst, reconnect, generation)
+                self.assertEqual(bool(result.get("frozen")), frozen)
+                await __import__("asyncio").sleep(0)
+        main.hub.reset_health(iid)
 
     async def test_unanswered_ims_with_active_or_unknown_calls_keeps_slow_path(self):
         inst = {"id": "guarded", "enabled": True,
@@ -474,6 +512,10 @@ class OfflineDeviceStatusTests(unittest.IsolatedAsyncioTestCase):
         capture.assert_not_called()
         main.hub.reset_health(iid)
         main.hub.reg_unanswered_recovery_at.pop(iid, None)
+
+    async def test_ims_rejection_uses_retry_budget_before_cooldown_rebuild(self):
+        main._record_lifecycle.reset_mock()
+        main.hub.health.pop("3", None)
         main.hub.status_cache.pop("3", None)
         rejected = {"state": "REGISTERING", "label": "Registering to IMS",
                     "reason_code": "reg_rejected", "reason": "Carrier rejected IMS.",
@@ -494,9 +536,9 @@ class OfflineDeviceStatusTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(main.hub, "drop_ami", new=AsyncMock()) as drop_ami:
             inst = {"id": "3", "enabled": True,
                     "retry": {"max": 3, "interval": 30}}
-            first = main.apply_health("3", inst, rejected)
+            first = main.apply_health("3", inst, rejected, "original")
             main.hub.health["3"]["fail_start"] = started - 91
-            exhausted = main.apply_health("3", inst, rejected)
+            exhausted = main.apply_health("3", inst, rejected, "original")
             for _ in range(20):
                 await __import__("asyncio").sleep(0.01)
                 if capture_and_stop.called:
@@ -512,7 +554,7 @@ class OfflineDeviceStatusTests(unittest.IsolatedAsyncioTestCase):
         capture_and_stop.assert_called_once()
         self.assertEqual(capture_and_stop.call_args.args[0], "3")
         self.assertIn("reg_rejected", capture_and_stop.call_args.args[2])
-        self.assertIsNone(capture_and_stop.call_args.args[3])
+        self.assertEqual(capture_and_stop.call_args.args[3], "original")
         main._record_lifecycle.assert_called_once()
         lifecycle_call = main._record_lifecycle.call_args
         self.assertEqual(

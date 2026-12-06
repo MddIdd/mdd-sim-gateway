@@ -24,6 +24,7 @@ import time
 
 import docker
 
+from . import engine_retirement
 from . import config as cfg, egress, media, rtp_forward, sysinfo
 from .egress_contract import ENGINE_LABEL
 
@@ -212,6 +213,14 @@ def _tail_lines(path: str, limit: int) -> list[str]:
         return []
 
 
+_IKE_RETRY = re.compile(r"\b(?:retransmit|retransmission)\s+\d+/\d+\b", re.IGNORECASE)
+
+
+def ike_retry_count(log_text: str) -> int:
+    """Count numbered transmissions, excluding configuration and failure summaries."""
+    return len(_IKE_RETRY.findall(log_text))
+
+
 def _charon_evidence(base: str) -> dict:
     """Summarise IKE health from the tunnel log.
 
@@ -226,7 +235,7 @@ def _charon_evidence(base: str) -> dict:
             last_state = line.strip()
             break
     return {"available": bool(lines),
-            "retransmits": sum(1 for line in lines if "retransmit" in line),
+            "retransmits": ike_retry_count("\n".join(lines)),
             "timeouts": sum(1 for line in lines if "TIMEOUT" in line),
             "last_state": last_state, "tail": lines[-40:]}
 
@@ -436,6 +445,11 @@ def ensure_image(client, reference: str = "") -> object:
 
 
 def start(inst: dict, settings: dict, dev_mounts: bool = False, reason: str = "rebuild"):
+    with engine_retirement.line_lock(DATA_DIR, inst["id"]):
+        return start_locked(inst, settings, dev_mounts, reason)
+
+
+def start_locked(inst, settings, dev_mounts, reason, expected_container_id=None):
     """(Re)create and start the engine container for an instance."""
     if ENGINE_NETWORK in {"host", "none"}:
         raise ValueError("MDD_ENGINE_NETWORK must be a Docker bridge network")
@@ -505,20 +519,23 @@ def start(inst: dict, settings: dict, dev_mounts: bool = False, reason: str = "r
     engine_subnet = _engine_network_subnet(client)
     if engine_subnet:
         rendered_inst = {**rendered_inst, "engine_subnet": engine_subnet}
-    cfg.write_instance_json(rendered_inst, settings)
     base, host_base = _instance_paths(iid)
     ports = inst.get("ports", {})
     # remove any existing container
     try:
         old = client.containers.get(container_name(iid))
+    except docker.errors.NotFound:
+        old = None
+    if old is not None:
         if not _owned(old):
             raise RuntimeError(f"refusing to replace foreign container {old.name}")
+        if expected_container_id is not None and old.id != expected_container_id:
+            raise engine_retirement.RetirementError("Recovery belongs to an older engine.")
         # Only a replacement destroys evidence; a first start has none to keep.
         capture_diagnostics(iid, inst, base, reason)
-        old.remove(force=True)
-    except docker.errors.NotFound:
-        pass
+        engine_retirement.retire(old)
 
+    cfg.write_instance_json(rendered_inst, settings)
     _clear_runtime_state(base)
 
     volumes = {
@@ -536,7 +553,7 @@ def start(inst: dict, settings: dict, dev_mounts: bool = False, reason: str = "r
     if dev_mounts:
         eng = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), "engine")
         for f in ["pin_keeper.py", "ami_usim.py", "render.py", "notify.py", "swu_ike.py",
-                  "log_capture.py", "vowifi_trace.py"]:
+                  "log_capture.py", "vowifi_trace.py", "supervise.py"]:
             volumes[os.path.join(eng, f)] = {"bind": f"/usr/local/bin/{f}", "mode": "ro"}
         volumes[os.path.join(eng, "entrypoint.sh")] = {"bind": "/entrypoint.sh", "mode": "ro"}
         volumes[os.path.join(eng, "templates")] = {"bind": "/opt/mdd-sim-gateway/templates", "mode": "ro"}
@@ -612,13 +629,13 @@ def start(inst: dict, settings: dict, dev_mounts: bool = False, reason: str = "r
             media_network.connect(c)
             c.start()
         except Exception:
-            c.remove(force=True)
+            engine_retirement.retire(c)
             raise
     if direct_network is not None:
         try:
             direct_network.connect(c)
         except Exception:
-            c.remove(force=True)
+            engine_retirement.retire(c)
             raise
     log.info("started engine container %s", c.name)
     if forwarded:
@@ -627,18 +644,23 @@ def start(inst: dict, settings: dict, dev_mounts: bool = False, reason: str = "r
 
 
 def stop(iid: str, expected_container_id: str | None = None):
+    with engine_retirement.line_lock(DATA_DIR, iid):
+        return _stop_locked(iid, expected_container_id)
+
+
+def _stop_locked(iid, expected_container_id=None):
     try:
         c = _client().containers.get(container_name(iid))
-        if not _owned(c):
-            raise RuntimeError(f"refusing to remove foreign container {c.name}")
-        if expected_container_id and str(c.id) != str(expected_container_id):
-            log.info("not stopping replacement engine %s (expected generation %s, found %s)",
-                     iid, expected_container_id, c.id)
-            return False
-        c.remove(force=True)
-        return True
     except docker.errors.NotFound:
         return False
+    if not _owned(c):
+        raise RuntimeError(f"refusing to remove foreign container {c.name}")
+    if expected_container_id and str(c.id) != str(expected_container_id):
+        log.info("not stopping replacement engine %s (expected generation %s, found %s)",
+                 iid, expected_container_id, c.id)
+        return False
+    engine_retirement.retire(c)
+    return True
 
 
 def capture_and_stop(iid: str, inst: dict, reason: str,
@@ -652,19 +674,19 @@ def capture_and_stop(iid: str, inst: dict, reason: str,
 
     Blocking (Docker exec + log read); callers on the event loop must use a worker thread.
     """
-    if expected_container_id:
-        try:
-            current = _client().containers.get(container_name(iid))
-            if not _owned(current):
-                raise RuntimeError(f"refusing to inspect foreign container {current.name}")
-            if str(current.id) != str(expected_container_id):
+    with engine_retirement.line_lock(DATA_DIR, iid):
+        if expected_container_id is not None:
+            try:
+                current = _client().containers.get(container_name(iid))
+                if not _owned(current):
+                    raise RuntimeError(f"refusing to inspect foreign container {current.name}")
+                if str(current.id) != str(expected_container_id):
+                    return False
+            except docker.errors.NotFound:
                 return False
-        except docker.errors.NotFound:
-            return False
-    base, _ = _instance_paths(iid)
-    capture_diagnostics(iid, inst, base, reason)
-    return (stop(iid, expected_container_id=expected_container_id)
-            if expected_container_id else stop(iid))
+        base, _ = _instance_paths(iid)
+        capture_diagnostics(iid, inst, base, reason)
+        return _stop_locked(iid, expected_container_id)
 
 
 def delete_instance_data(iid: str) -> bool:

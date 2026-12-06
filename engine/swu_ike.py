@@ -60,8 +60,7 @@ def prepare_ipsec_worker(parent_pid, role):
     """Detach an ESP worker from the parent log pipe and bind it to its parent process."""
     global _WORKER_LOG_PATH
     # fork inherits main()'s graceful tunnel teardown handler. PDEATHSIG must terminate only the
-    # worker: running the parent's handler here would overwrite its classified DOWN status, send
-    # duplicate notifications and transmit DELETE with a stale fork-time message id.
+    # worker. Running the parent's handler here would spuriously wake its shutdown pipe.
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
     signal.signal(signal.SIGINT, signal.SIG_DFL)
     try:
@@ -317,7 +316,7 @@ def swu_apply_pcscf(addr, tunnel_rebuilt=False):
     for 17.5 minutes, until the dead transport failed on its own. A rebuilt tunnel is applied
     unconditionally; a P-CSCF change inside a live tunnel (restoration) still keys on the value.
     """
-    if not addr:
+    if not addr or os.path.exists("/run/mdd-engine-draining"):
         return
     last = None
     try:
@@ -361,6 +360,8 @@ def swu_apply_pcscf(addr, tunnel_rebuilt=False):
         # leave the marker stale and re-trigger this on the next discovery.
         with open(os.path.join(SWU_RUNDIR, "pcscf.applied"), "w") as f:
             f.write(addr)
+        if os.path.exists("/run/mdd-engine-draining"):
+            return
         if mode == "restart":
             # Asterisk re-execs itself; the container, this process and the tunnel all survive.
             # Any call in progress is dropped — acceptable here because the tunnel carrying it
@@ -1215,6 +1216,8 @@ ROLE_RESPONDER = 0
 class swu():
 
     def __init__(self, source_address,epdg_address,apn,modem,default_gateway,mcc,mnc,imsi,netns):
+        self.esp_workers = []
+        self.tunnel = None
         self.source_address = source_address
         self.epdg_address = epdg_address
         self.apn = apn
@@ -1729,6 +1732,13 @@ class swu():
                     if remaining <= 0:
                         break
                     try:
+                        stop_fd = getattr(self, "stop_fd", None)
+                        if stop_fd is not None:
+                            ready, _, _ = select.select([stop_fd, sock], [], [], remaining)
+                            if stop_fd in ready:
+                                raise SystemExit(0)
+                            if not ready:
+                                break
                         sock.settimeout(remaining)
                         data, address = sock.recvfrom(2000)
                     except socket.timeout:
@@ -3298,7 +3308,6 @@ class swu():
                 self.exec_in_netns("ip rule del from %s lookup %s pref %s" % (src, table, pref) + " 2>/dev/null")
                 self.exec_in_netns("ip route flush table %s" % table + " 2>/dev/null")
             self.exec_in_netns("route del " + self.server_address[0] + "/32", shell=True)
-            os.close(self.tunnel)
             if self.dns_address_list != []:
                 subprocess.call("cp /etc/resolv.backup.conf /etc/resolv.conf", shell=True)
       
@@ -5231,23 +5240,54 @@ class swu():
             return OK,''
 
 
+    def close_dataplane(self):
+        """Retire both ESP workers even if the peer or one local pipe has disappeared."""
+        workers = self.esp_workers
+        for worker, pipe in workers:
+            if worker.pid is None or not worker.is_alive():
+                continue
+            try:
+                # Do not let a full IPC socket prevent the bounded fallback below.
+                os.set_blocking(pipe.fileno(), False)
+                pipe.send(bytes([INTER_PROCESS_DELETE_SA]))
+            except (OSError, ValueError):
+                pass
+        for worker, pipe in list(workers):
+            if worker.pid is not None:
+                worker.join(1)
+                if worker.is_alive():
+                    worker.terminate()
+                    worker.join(1)
+                if worker.is_alive():
+                    worker.kill()
+                    worker.join(1)
+                if worker.is_alive():
+                    continue
+                worker.close()
+            pipe.close()
+            workers.remove((worker, pipe))
+        if workers:
+            raise RuntimeError("ESP worker did not exit")
+        if self.tunnel is not None:
+            try:
+                self.delete_routes()
+            finally:
+                os.close(self.tunnel)
+                self.tunnel = None
+
     def state_delete(self,initiator,kill = True):
-        if initiator == True:
-            
-            #if kill == True: #reauth scenario without delete (comment this line, and uncomment the next one)
-            if True:        
+        if initiator:
+            try:
                 self.message_id_request += 1
                 packet = self.create_INFORMATIONAL_delete(IKE)
                 self.send_data(packet)
                 print('sending INFORMATIONAL (delete IKE)')
-                
-            self.ike_to_ipsec_encoder.send(bytes([INTER_PROCESS_DELETE_SA]))
-            self.ike_to_ipsec_decoder.send(bytes([INTER_PROCESS_DELETE_SA])) 
-            self.delete_routes()   
-            if kill == True:
+            except Exception as exc:
+                swu_log("peer DELETE failed (%s); retiring local tunnel" % type(exc).__name__)
+            self.close_dataplane()
+            if kill:
                 exit(1)
 
-        
         else:
             # Scan the request: is there a DELETE payload, and is REACTIVATION_REQUESTED_CAUSE
             # present? (TS 24.302 clause 7.2.4.2: a DELETE carrying REACTIVATION_REQUESTED_CAUSE
@@ -5289,9 +5329,7 @@ class swu():
                                     "after %ds" % self.seconds_since_connect())
                             swu_notify("tunnel_deleted_by_peer",
                                        str(self.seconds_since_connect()))
-                            self.ike_to_ipsec_encoder.send(bytes([INTER_PROCESS_DELETE_SA]))
-                            self.ike_to_ipsec_decoder.send(bytes([INTER_PROCESS_DELETE_SA]))
-                            self.delete_routes()
+                            self.close_dataplane()
                             exit(1)
 
                     elif protocol == ESP:
@@ -5325,9 +5363,7 @@ class swu():
                                     swu_log("active ESP SA deleted by ePDG%s; tearing down for "
                                             "supervised re-establish" %
                                             (" (REACTIVATION requested)" if reactivation else ""))
-                                    self.ike_to_ipsec_encoder.send(bytes([INTER_PROCESS_DELETE_SA]))
-                                    self.ike_to_ipsec_decoder.send(bytes([INTER_PROCESS_DELETE_SA]))
-                                    self.delete_routes()
+                                    self.close_dataplane()
                                     exit(1)
                         
                         
@@ -5756,11 +5792,17 @@ class swu():
         ipsec_input_worker = multiprocessing.Process(
             target=self.encapsulate_ipsec,
             args=([self.ipsec_encoder_to_ike], worker_parent_pid))
+        ipsec_input_worker.daemon = True
+        self.esp_workers.append((ipsec_input_worker, self.ike_to_ipsec_encoder))
         ipsec_input_worker.start()
         ipsec_output_worker = multiprocessing.Process(
             target=self.decapsulate_ipsec,
             args=([self.ipsec_decoder_to_ike], worker_parent_pid))
+        ipsec_output_worker.daemon = True
+        self.esp_workers.append((ipsec_output_worker, self.ike_to_ipsec_decoder))
         ipsec_output_worker.start()
+        self.ipsec_encoder_to_ike.close()
+        self.ipsec_decoder_to_ike.close()
         
         inter_process_list_start_encoder = [
             INTER_PROCESS_CREATE_SA,
@@ -5824,6 +5866,9 @@ class swu():
                 ctl_f = None
         ctl_src = ctl_f if ctl_f is not None else sys.stdin
         socket_list = [ctl_src, self.socket, self.ike_to_ipsec_decoder]
+        stop_fd = getattr(self, "stop_fd", None)
+        if stop_fd is not None:
+            socket_list.append(stop_fd)
 
         # G4: seed the liveness clock; reset on every protected IKE message decoded below.
         self._last_rx = time.monotonic()
@@ -5876,6 +5921,8 @@ class swu():
             ) if t is not None]
             _timeout = min(_timeouts) if _timeouts else None
             read_sockets, write_sockets, error_sockets = select.select(socket_list, [], [], _timeout)
+            if stop_fd is not None and stop_fd in read_sockets:
+                raise SystemExit(0)
 
             for sock in read_sockets:
      
@@ -6033,18 +6080,7 @@ class swu():
             swu_log("liveness: %d consecutive DPD probes unanswered (~%ds of silence) -> ePDG "
                     "declared dead, tearing down for supervised re-establish" %
                     (self._liveness_outstanding, int(idle)))
-            try:
-                # best-effort DELETE in case the peer is actually still there; kill=False so we
-                # exit ourselves (fresh sockets on restart) rather than lingering.
-                self.state_delete(True, kill=False)
-            except Exception:
-                pass
-            try:
-                swu_write_status("DOWN", reason_code="liveness_timeout", reason_policy="transient")
-                swu_notify("tunnel_down")
-            except Exception:
-                pass
-            exit(1)
+            self._rekey_teardown("liveness_timeout")
         try:
             packet = self.create_INFORMATIONAL_liveness()
             self.send_data(packet)
@@ -6245,15 +6281,10 @@ class swu():
     def _rekey_teardown(self, reason_code):
         """Fallback used when a proactive rekey can't complete: best-effort DELETE, publish a
         transient DOWN, and exit so the entrypoint supervisor re-establishes the tunnel."""
-        try:
-            self.state_delete(True, kill=False)   # DELETE + tear down SAs; we exit ourselves
-        except Exception:
-            pass
-        try:
-            swu_write_status("DOWN", reason_code=reason_code, reason_policy="transient")
-            swu_notify("tunnel_down")
-        except Exception:
-            pass
+        self.reject_reason_code = reason_code
+        self.reject_reason_policy = "transient"
+        self.reject_backoff_seconds = None
+        self.state_delete(True, kill=False)
         exit(1)
 
     def _sim_auth_failed(self):
@@ -6280,9 +6311,6 @@ class swu():
         policy = self.reject_reason_policy
         if policy in ("no_retry", "backoff"):
             reason = self.reject_reason_code or "reject"
-            extra = {"reason_code": reason, "reason_policy": policy}
-            if self.reject_backoff_seconds:
-                extra["backoff"] = self.reject_backoff_seconds
             if policy == "no_retry":
                 swu_log("attach rejected with no-retry policy (%s); not re-attempting on the same "
                         "SIM/PLMN — exiting for supervised back-off (durable Tw3 is the manager's "
@@ -6292,8 +6320,6 @@ class swu():
                     else "implementation default (supervised restart cadence)"
                 swu_log("attach rejected with backoff policy (%s); backoff=%s — not busy-looping, "
                         "exiting for supervised re-attempt" % (reason, bo))
-            swu_write_status("DOWN", **extra)
-            swu_notify("tunnel_down")
             exit(1)
         return False
 
@@ -7396,29 +7422,29 @@ def main():
     # VoWiFi engine addition: clean shutdown. On SIGTERM/SIGINT send an IKE DELETE so the ePDG
     # frees the SA immediately -- a hard kill leaves a lingering SA that makes the NEXT
     # IKE_SA_INIT get NO_PROPOSAL_CHOSEN until the ePDG's liveness timer expires.
+    stopping = False
+    a.stop_fd, stop_writer = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+
     def _term(signum, frame):
-        swu_log("signal %d -> tearing down tunnel (IKE DELETE)" % signum)
-        try:
-            swu_write_status("DOWN")
-            swu_notify("tunnel_down")
-        except Exception:
-            pass
-        try:
-            a.state_delete(True)     # sends INFORMATIONAL(DELETE IKE), removes routes, exit(1)
-        except SystemExit:
-            raise
-        except Exception:
-            os._exit(0)
+        nonlocal stopping
+        if not stopping:
+            stopping = True
+            os.write(stop_writer, b"x")
+
     _signal.signal(_signal.SIGTERM, _term)
     _signal.signal(_signal.SIGINT, _term)
 
-    swu_write_status("CONNECTING")
     try:
+        swu_write_status("CONNECTING")
         a.start_ike()
     finally:
-        # start_ike only returns/raises when the tunnel could not be (re)established. Preserve any
-        # G2 reject classification the auth flow recorded so the manager/WebUI keep the accurate
-        # reason (and so _reject_guard's DOWN+reason isn't clobbered by a bare DOWN here).
+        # Do not interrupt the finalizer with a repeated stop request.
+        _signal.signal(_signal.SIGTERM, _signal.SIG_IGN)
+        _signal.signal(_signal.SIGINT, _signal.SIG_IGN)
+        os.close(stop_writer)
+        os.close(a.stop_fd)
+        a.stop_fd = None
+        # This is the single terminal notification for this IKE process.
         _extra = {}
         if getattr(a, "reject_reason_code", None):
             _extra["reason_code"] = a.reject_reason_code
@@ -7428,6 +7454,10 @@ def main():
                 _extra["backoff"] = a.reject_backoff_seconds
         swu_write_status("DOWN", **_extra)
         swu_notify("tunnel_down")
+        if stopping and a.tunnel is not None:
+            a.state_delete(True, kill=False)
+        else:
+            a.close_dataplane()
     
     
     

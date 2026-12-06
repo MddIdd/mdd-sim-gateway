@@ -28,13 +28,13 @@ class EngineImageRefreshTests(unittest.TestCase):
         # know to pass: nobody upgrading reads release notes for "--engines".
         reload_body = _body("cmd_reload")
         self.assertIn('[ "$ENGINE_IMAGE_CHANGED" = 1 ]', reload_body)
-        removal = reload_body.index("docker rm -f")
+        removal = reload_body.index('retire_engine "$n"')
         condition = reload_body.rindex("if [", 0, removal)
         self.assertIn("ENGINE_IMAGE_CHANGED", reload_body[condition:removal])
 
     def test_removed_containers_trigger_a_control_plane_rescan(self):
         reload_body = _body("cmd_reload")
-        removal = reload_body.index("docker rm -f")
+        removal = reload_body.index('retire_engine "$n"')
         restart = reload_body.index("restart_control_plane", removal)
         self.assertLess(removal, restart)
         self.assertIn('removed=$((removed + 1))', reload_body[removal:restart])

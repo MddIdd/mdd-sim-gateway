@@ -29,6 +29,13 @@ except ModuleNotFoundError:  # Imported as host.mdd_container_update by tests.
     from host import mdd_update
 
 
+try:
+    from control.app import engine_retirement
+except ModuleNotFoundError:  # Container helper executes from /app/host.
+    sys.path.insert(0, "/app/control")
+    from app import engine_retirement
+
+
 COMPONENTS = ("control", "hardware", "egress", "engine")
 BASE_COMPONENTS = ("hardware", "egress", "control")
 # Hardware may have to reset the modem to recover a stale QMI session before it is healthy.
@@ -318,7 +325,7 @@ def settle_services(client, services) -> None:
                 time.sleep(2)
 
 
-def compose_up(compose: Path, wait, client=None) -> None:
+def compose_up(compose: Path, wait, client=None, before_control=None) -> None:
     """Recreate the base services in dependency order, waiting on this helper's clock.
 
     Control declares `depends_on: {condition: service_healthy}` on Hardware, and Compose
@@ -342,6 +349,8 @@ def compose_up(compose: Path, wait, client=None) -> None:
     wait("egress")
     if client is not None:
         settle_services(client, ("control",))
+    if before_control is not None:
+        before_control()
     run([*command, "control"], cwd=project_dir, timeout=600, env=environment)
 
 
@@ -370,23 +379,35 @@ def docker_root_free_bytes(client) -> int:
         raise mdd_update.UpdateError("could not measure free Docker image-store space") from exc
 
 
-def recreate_engine(client, name: str) -> None:
-    """Ask the freshly started Control container to recreate one previously running line."""
+def line_id(name):
     prefix = "mdd-sim-gateway-engine-"
     iid = name.removeprefix(prefix)
     if name == iid or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", iid):
         raise mdd_update.UpdateError(f"invalid managed Engine name: {name}")
+    return iid
+
+
+class LineRolloutError(mdd_update.UpdateError):
+    def __init__(self, name, generation, detail):
+        super().__init__(f"could not recreate {name}: {detail}")
+        self.line = name
+        self.generation = generation
+
+
+def recreate_engine(client, name, expected_id):
+    """The target Control checks the observed generation under its normal lifecycle lock."""
+    iid = line_id(name)
     control = client.containers.get("mdd-sim-gateway-control")
-    command = [
-        "python", "-c",
-        ("import os,sys; from app import config as cfg, engine; "
-         "i=cfg.get_instance(sys.argv[1]); "
-         "assert i is not None, 'saved line is missing'; "
-         "engine.start(i, cfg.get_settings(), "
-         "dev_mounts=os.environ.get('MDD_DEV_MOUNTS','') == '1', "
-         "reason='release_update')"),
-        iid,
-    ]
+    command = ["python", "-c", """import os, sys
+from app import config as cfg, engine, engine_retirement
+expected, iid = sys.argv[1:]
+with engine_retirement.line_lock(engine.DATA_DIR, iid):
+    inst = cfg.get_instance(iid)
+    if (inst and inst.get('enabled', True)
+            and engine.container_runtime(iid)['container_id'] == expected):
+        engine.start_locked(inst, cfg.get_settings(), os.environ.get('MDD_DEV_MOUNTS') == '1',
+                            'release_update', expected)
+""", expected_id, iid]
     result = control.exec_run(command)
     if hasattr(result, "exit_code"):
         exit_code, output = int(result.exit_code), result.output
@@ -394,7 +415,7 @@ def recreate_engine(client, name: str) -> None:
         exit_code, output = int(result[0]), result[1]
     if exit_code:
         detail = output.decode(errors="replace") if isinstance(output, bytes) else str(output)
-        raise mdd_update.UpdateError(f"could not recreate {name}: {detail[-1000:].strip()}")
+        raise LineRolloutError(name, expected_id, detail[-1000:].strip())
 
 
 def roll_engines(client, target_image_id: str, status: mdd_update.Status) -> None:
@@ -404,9 +425,35 @@ def roll_engines(client, target_image_id: str, status: mdd_update.Status) -> Non
         name = old.name
         status.publish("running", "engine_rollout", artifact=name,
                        engine_index=index, engine_total=len(engines))
-        old.remove(force=True)
-        recreate_engine(client, name)
+        if old.image.id != target_image_id:
+            recreate_engine(client, name, old.id)
         wait_container(client, name, target_image_id, timeout=240)
+
+
+def restore_lines_before_control(client, compose, old_engine_ids):
+    """Recreate absent lines while the old Control and its health loop are still stopped."""
+    compose_file, project_dir = compose_location(compose)
+    for name, image_id in old_engine_ids.items():
+        iid = line_id(name)
+        try:
+            current = client.containers.get(name)
+        except docker.errors.NotFound:
+            # A one-shot Control has the original configuration and no background poller.
+            # The normal Control only starts after all rollback lines have been restored.
+            run(["docker", "compose", "-p", "mdd-sim-gateway", "-f", str(compose_file),
+                 "--project-directory", str(project_dir), "run", "--rm", "--no-deps", "-T",
+                 "--entrypoint", "python", "control", "-c", """import os, sys
+from app import config as cfg, engine
+inst = cfg.get_instance(sys.argv[1])
+if inst and inst.get('enabled', True):
+    engine.start(inst, cfg.get_settings(), os.environ.get('MDD_DEV_MOUNTS') == '1',
+                 reason='release_update')
+""", iid], cwd=project_dir, env=compose_environment())
+        else:
+            if current.image.id != image_id:
+                raise mdd_update.UpdateError(f"unexpected rollback generation for {name}")
+            if current.status == "exited":
+                current.start()
 
 
 RELAY_CONTAINER = "mdd-sim-gateway-relay"
@@ -456,7 +503,7 @@ def remove_relay(client) -> None:
         print(f"could not remove the media relay after rollback: {exc}", file=sys.stderr)
 
 
-def perform(project: Path, version: str, repository: str, network_path: Path,
+def perform(project: Path, version: str, repository: str, network_path: Path | None,
             status: mdd_update.Status) -> None:
     staging = Path(tempfile.mkdtemp(prefix="container-update.", dir=str(project / "update")))
     client = None
@@ -573,6 +620,8 @@ def perform(project: Path, version: str, repository: str, network_path: Path,
             wait_container(client, f"mdd-sim-gateway-{component}", image_ids[component],
                            timeout=WAIT_SECONDS.get(component, 180))
 
+        # Retire the old health poller before its egress/hardware services go away.
+        settle_services(client, ("control",))
         compose_up(compose, wait_new, client)
         wait_new("control")
         roll_engines(client, image_ids["engine"], status)
@@ -599,25 +648,40 @@ def perform(project: Path, version: str, repository: str, network_path: Path,
         if switched and compose is not None and compose_backup.is_file() and client is not None:
             try:
                 status.publish("running", "rollback", error=str(exc)[:1000])
-                shutil.copy2(compose_backup, compose)
+                if isinstance(exc, LineRolloutError):
+                    # A failed drain can have stopped only part of the original line.
+                    # Keep the fixed manager active if that exact line is still unsafe.
+                    try:
+                        held = client.containers.get(exc.line)
+                    except docker.errors.NotFound:
+                        held = None
+                    if held is not None and held.id == exc.generation:
+                        engine_retirement.retire_managed(client, exc.line, project, held.id)
                 def wait_old(component):
                     wait_container(client, f"mdd-sim-gateway-{component}",
                                    old_base_ids[component],
                                    timeout=WAIT_SECONDS.get(component, 180))
 
-                compose_up(compose, wait_old, client)
-                wait_old("control")
+                # The rollback target may predate graceful retirement. Retire mismatched
+                # engines before putting the old manager in charge of the Docker socket.
+                settle_services(client, ("control",))
                 for name, old_image_id in old_engine_ids.items():
                     try:
                         current = client.containers.get(name)
-                        current.reload()
-                        if current.image.id == old_image_id \
-                                and (current.attrs.get("State") or {}).get("Status") == "running":
-                            continue
-                        current.remove(force=True)
                     except docker.errors.NotFound:
-                        pass
-                    recreate_engine(client, name)
+                        continue
+                    if current.image.id != old_image_id:
+                        engine_retirement.retire_managed(client, name, project, current.id)
+                # Also account for a line the new Control provisioned during the switch.
+                for current in client.containers.list(filters={"label": [
+                        f"{MANAGED}=true", f"{COMPONENT}=engine"]}):
+                    if current.name not in old_engine_ids and current.image.id == image_ids["engine"]:
+                        engine_retirement.retire_managed(client, current.name, project, current.id)
+                shutil.copy2(compose_backup, compose)
+                compose_up(compose, wait_old, client, before_control=lambda:
+                           restore_lines_before_control(client, compose, old_engine_ids))
+                wait_old("control")
+                for name, old_image_id in old_engine_ids.items():
                     wait_container(client, name, old_image_id, timeout=240)
                 remove_relay(client)
                 rollback_ok = True
@@ -641,7 +705,7 @@ def main() -> None:
     parser.add_argument("--data", required=True, type=Path)
     parser.add_argument("--version", required=True)
     parser.add_argument("--repository", required=True)
-    parser.add_argument("--network-config", required=True, type=Path)
+    parser.add_argument("--network-config", type=Path)
     args = parser.parse_args()
     if not mdd_update.VERSION_RE.fullmatch(args.version) \
             or not mdd_update.REPOSITORY_RE.fullmatch(args.repository):
@@ -650,7 +714,8 @@ def main() -> None:
     (project / "update").mkdir(mode=0o700, parents=True, exist_ok=True)
     status = mdd_update.Status(project / "orchestrator" / "update-status.json", args.version)
     try:
-        perform(project, args.version, args.repository, args.network_config.resolve(), status)
+        network = args.network_config.resolve() if args.network_config else None
+        perform(project, args.version, args.repository, network, status)
     except Exception as exc:
         print(str(exc), file=sys.stderr)
         raise SystemExit(1)

@@ -95,11 +95,12 @@ def nameservers() -> list[str]:
         return []
 
 
-def classify_ike(iid: str) -> tuple[str, str]:
+def classify_ike(iid: str, swu: dict | None = None) -> tuple[str, str]:
     """Inspect recent charon (IKE) log to classify why the tunnel isn't up."""
     log = engine.charon_log(iid, 400)
     usim = engine.usim_status(iid)
-    swu = engine.read_run_json(iid, "swu_status.json") or {}
+    if swu is None:
+        swu = engine.read_run_json(iid, "swu_status.json") or {}
     low = log.lower()
     # swu_ike publishes the exact terminal action before its supervisor re-establishes the
     # tunnel. Prefer that machine-readable evidence over generic words in the log tail.
@@ -108,6 +109,8 @@ def classify_ike(iid: str) -> tuple[str, str]:
         # swu_ike refused to send IKE to a loopback/unroutable ePDG (direct mode, where the
         # engine resolves the name itself). Must win over the generic "timeout" wording.
         return "epdg_placeholder", REASONS["epdg_placeholder"]
+    if terminal == "liveness_timeout":
+        return "tunnel_network", REASONS["tunnel_network"]
     if terminal == "rekey_timeout":
         return "tunnel_child_rekey_timeout", REASONS["tunnel_child_rekey_timeout"]
     if terminal == "ike_rekey_timeout":
@@ -131,7 +134,7 @@ def classify_ike(iid: str) -> tuple[str, str]:
             "no proposal" in low:
         return "tunnel_proposal", REASONS["tunnel_proposal"]
     # No response / retransmits -> network
-    if "retransmit" in low or "giving up" in low or "no route" in low or \
+    if "retransmission" in low or "retransmit" in low or "giving up" in low or "no route" in low or \
             "destination unreachable" in low or "timeout" in low:
         return "tunnel_network", REASONS["tunnel_network"]
     # Not enough info yet -> still setting up
@@ -190,7 +193,10 @@ async def compute(inst: dict, ami_client=None, runtime: dict | None = None) -> d
         if answer == "placeholder":
             detail["nameservers"] = nameservers()
             return out("EPDG_UNRESOLVED", "epdg_placeholder")
-        code, _ = await asyncio.to_thread(classify_ike, iid)
+        swu = await asyncio.to_thread(engine.read_run_json, iid, "swu_status.json") or {}
+        detail["ike_state"] = swu.get("state")
+        detail["ike_terminal_reason"] = swu.get("reason_code")
+        code, _ = await asyncio.to_thread(classify_ike, iid, swu)
         if code == "epdg_placeholder":
             return out("EPDG_UNRESOLVED", code)
         r = out("TUNNEL_DOWN", code)

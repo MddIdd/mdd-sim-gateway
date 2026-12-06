@@ -13,6 +13,8 @@
 # /run/pcscd socket. The pcsc-lite client library is pinned to the same version as the host
 # pcscd (see Dockerfile PCSC_VERSION) so the client/server protocol always matches.
 set -u
+# The PID 1 supervisor owns shutdown even while this shell waits for the SIM.
+trap 'exit 0' TERM INT
 
 export MDD_RUNDIR="${MDD_RUNDIR:-/run/mdd-sim-gateway}"
 # /logs is bind-mounted from the host and survives both a container restart and a rebuild, so
@@ -175,7 +177,7 @@ rm -f "$MDD_RUNDIR/swu.ctl" "$MDD_RUNDIR/swu_status.json"
 SWU_STABLE_SECONDS="${SWU_STABLE_SECONDS:-120}"
 (
   backoff=4
-  while true; do
+  while [ ! -e /run/mdd-engine-draining ]; do
     log "swu_ike starting"
     started=$(date +%s)
     python3 -u /usr/local/bin/swu_ike.py \

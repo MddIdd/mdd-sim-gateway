@@ -4,6 +4,10 @@ All notable changes follow Keep a Changelog and Semantic Versioning.
 
 ## [Unreleased]
 
+### Fixed
+
+- Lines now release ESP workers after a lost tunnel and retain the original disconnect reason. Stopping, replacing or updating a line checks that its tunnel and IMS IPsec state have been released before Docker removes the engine. Incomplete shutdown preserves the container and its data for investigation.
+
 ## [1.14.6] - 2026-12-05
 
 ### Fixed

@@ -445,6 +445,17 @@ engine_names() {
   done
 }
 
+retire_engine() {
+  if [ -x "$VENV_DIR/bin/python" ]; then
+    "$VENV_DIR/bin/python" "$REPO_DIR/control/app/engine_retirement.py" "$1" "$(data_dir_abs)"
+  else
+    docker run --rm --network none --entrypoint python \
+      -v /var/run/docker.sock:/var/run/docker.sock \
+      -v "$(data_dir_abs):/data" -v "$REPO_DIR/control/app:/retirement:ro" \
+      "$CONTROL_IMAGE" /retirement/engine_retirement.py "$1" /data
+  fi
+}
+
 docker_preflight() {
   case "$MDD_PORT" in ''|*[!0-9]*) die "MDD_PORT must be a number between 1 and 65535";; esac
   [ "$MDD_PORT" -ge 1 ] && [ "$MDD_PORT" -le 65535 ] || die "MDD_PORT must be between 1 and 65535"
@@ -1381,7 +1392,8 @@ cmd_reload() {
   if [ "$RECREATE_ENGINES" = 1 ] || [ "$ENGINE_IMAGE_CHANGED" = 1 ]; then
     removed=0
     for n in $(engine_names); do
-      docker rm -f "$n" >/dev/null 2>&1 && removed=$((removed + 1)) || true
+      retire_engine "$n" || die "could not retire $n; existing line retained"
+      removed=$((removed + 1))
     done
     # A disappearing container is reported as STOPPED and does not enter health recovery. A
     # control-plane restart starts with an empty card table, so its first reader scan treats each
@@ -1561,7 +1573,7 @@ cmd_uninstall() {
   fi
   info "removing MDD containers…"
   if managed_control_exists; then docker rm -f "$CONTROL_NAME" >/dev/null; fi
-  for n in $(engine_names); do docker rm -f "$n" >/dev/null 2>&1 || true; done
+  for n in $(engine_names); do retire_engine "$n" || die "could not retire $n; data retained"; done
   if docker_container_owned "$RELAY_NAME"; then docker rm -f "$RELAY_NAME" >/dev/null 2>&1 || true; fi
   docker network rm "$MEDIA_NETWORK" >/dev/null 2>&1 || true
   if [ "$PURGE" = 1 ]; then

@@ -10,6 +10,7 @@ images pass their architecture/component/version checks.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import re
@@ -715,7 +716,14 @@ def main() -> None:
     status = mdd_update.Status(project / "orchestrator" / "update-status.json", args.version)
     try:
         network = args.network_config.resolve() if args.network_config else None
-        perform(project, args.version, args.repository, network, status)
+        # A detached helper may outlive its launcher. Serialize every entry point
+        # before writing status, importing images or changing the Compose project.
+        with (project / "update" / "container-update.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise mdd_update.UpdateError("Another container update is already running.") from None
+            perform(project, args.version, args.repository, network, status)
     except Exception as exc:
         print(str(exc), file=sys.stderr)
         raise SystemExit(1)

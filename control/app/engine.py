@@ -649,10 +649,11 @@ def stop(iid: str, expected_container_id: str | None = None):
 
 
 def _stop_locked(iid, expected_container_id=None):
-    try:
-        c = _client().containers.get(container_name(iid))
-    except docker.errors.NotFound:
-        return False
+    with engine_retirement.docker_shutdown_errors():
+        try:
+            c = _client().containers.get(container_name(iid))
+        except docker.errors.NotFound:
+            return False
     if not _owned(c):
         raise RuntimeError(f"refusing to remove foreign container {c.name}")
     if expected_container_id and str(c.id) != str(expected_container_id):

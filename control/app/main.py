@@ -915,7 +915,8 @@ async def _auto_start_hotplugged_line(iid: str) -> None:
     try:
         await asyncio.sleep(6)
         inst = cfg.get_instance(iid)
-        if not inst or await asyncio.to_thread(engine.is_running, iid):
+        if (not inst or hub.health_for(iid).get("frozen_code") == "shutdown_pending"
+                or await asyncio.to_thread(engine.is_running, iid)):
             return
         cards = hub.cards_list()
         card_info = next((item for item in cards if item.get("present")
@@ -2776,6 +2777,9 @@ def _with_status_activity(iid: str, st: dict) -> dict:
     if retrying:
         current = "Rebuilding the VoWiFi line automatically"
         next_action = "The SIM will be read again, then ePDG and IMS will reconnect."
+    elif st.get("frozen") and st.get("reason_code") == "shutdown_pending":
+        current = st.get("reason") or "Engine shutdown is incomplete."
+        next_action = "Inspect the engine and retry the stop once it is ready."
     elif st.get("frozen") and remaining:
         current = "Automatic recovery is waiting"
         next_action = "The VoWiFi line will be rebuilt in {seconds} seconds."
@@ -3014,6 +3018,9 @@ def apply_health(iid, inst, st, container_id: str | None = None):
     h = hub.health_for(iid)
     state = st["state"]
     now = time.monotonic()
+
+    if h.get("frozen_code") == "shutdown_pending":
+        return _frozen(h, st, rmax)
 
     if not inst.get("enabled", True):
         hub.reset_health(iid, "line_disabled")
@@ -6230,51 +6237,64 @@ async def api_instance_country(iid: str, body: dict):
             "applied": bool(safe.get("applied"))}
 
 
-@app.delete("/api/instances/{iid}")
-async def api_instance_delete(iid: str, delete_history: bool = True, confirm_id: str = ""):
-    """Delete one SIM line and its engine data; optionally retain SMS/call history.
+async def _complete_line_operation(operation):
+    """Finish the accepted lifecycle operation when the HTTP caller disconnects."""
+    task = asyncio.create_task(operation)
+    _background_tasks.add(task)
 
-    If the card is still inserted, suppress automatic draft creation until it is physically
-    removed. Otherwise the card monitor would recreate the line immediately and make a
-    successful delete look broken.
-    """
-    if str(confirm_id) != str(iid):
-        raise HTTPException(400, "confirm_id must exactly match the SIM line id")
+    def finished(job):
+        _background_tasks.discard(job)
+        if not job.cancelled():
+            job.exception()  # Also consume errors when the original waiter disconnected.
+
+    task.add_done_callback(finished)
+    return await asyncio.shield(task)
+
+
+def _delete_line_storage(iid, delete_history, cards):
     with engine_retirement.line_lock(engine.DATA_DIR, iid):
         inst = cfg.get_instance(iid)
         if not inst:
             raise HTTPException(404, "no such instance")
-        inserted = any(card_info.get("present") and (
-            str(card_info.get("matched") or "") == str(iid)
-            or (inst.get("iccid") and str(card_info.get("iccid") or "") == str(inst["iccid"])))
-            for card_info in hub.cards_list())
-        # Old migrations could leave two records for the same ICCID. Deleting one must not pause
-        # or strand the surviving line that should take ownership of the still-inserted SIM.
+        inserted = any(card.get("present") and (
+            str(card.get("matched") or "") == iid
+            or (inst.get("iccid") and card.get("iccid") == inst["iccid"])) for card in cards)
         replacements = [item for item in cfg.list_instances()
-                        if str(item.get("id")) != str(iid)
-                        and inst.get("iccid")
-                        and str(item.get("iccid") or "") == str(inst.get("iccid"))]
-        await asyncio.to_thread(engine._stop_locked, iid)
+                        if str(item.get("id")) != iid and inst.get("iccid")
+                        and str(item.get("iccid") or "") == str(inst["iccid"])]
+        engine._stop_locked(iid)
         if inserted and inst.get("iccid") and not replacements:
-            await asyncio.to_thread(cfg.suppress_card_until_removal, inst["iccid"])
-        await hub.drop_ami(iid)
-        hub.status_cache.pop(str(iid), None)
-        hub.status_sampled_at.pop(str(iid), None)
-        hub.health.pop(str(iid), None)
-        hub._msisdn_tries.pop(str(iid), None)
-        cfg.delete_instance(iid)
-        await asyncio.to_thread(engine.delete_instance_data, iid)
+            cfg.suppress_card_until_removal(inst["iccid"])
+        engine.delete_instance_data(iid)
         deleted_messages = deleted_calls = 0
         if delete_history:
-            deleted_messages, deleted_calls = await asyncio.gather(
-                asyncio.to_thread(store.clear_messages, iid),
-                asyncio.to_thread(store.clear_calls, iid))
-        # Line ids are reused by the next created line, so its connectivity timeline always goes
-        # with the line it describes — a new SIM must never inherit another SIM's outages.
-        _line_state_written.pop(str(iid), None)
-        _line_registered_written.pop(str(iid), None)
-        await asyncio.to_thread(store.clear_line_states, iid)
-        await asyncio.to_thread(store.clear_allowance_data, iid)
+            deleted_messages = store.clear_messages(iid)
+            deleted_calls = store.clear_calls(iid)
+        # Keep the id reserved until its per-line files and history have been retired.
+        store.clear_line_states(iid)
+        store.clear_allowance_data(iid)
+        cfg.delete_instance(iid)
+        return inserted, replacements, deleted_messages, deleted_calls
+
+
+@app.delete("/api/instances/{iid}")
+async def api_instance_delete(iid: str, delete_history: bool = True, confirm_id: str = ""):
+    """Delete one SIM line and its engine data; optionally retain SMS/call history."""
+    if str(confirm_id) != str(iid):
+        raise HTTPException(400, "confirm_id must exactly match the SIM line id")
+    return await _complete_line_operation(_delete_line(str(iid), delete_history))
+
+
+async def _delete_line(iid, delete_history):
+    inserted, replacements, deleted_messages, deleted_calls = await asyncio.to_thread(
+        _delete_line_storage, iid, delete_history, hub.cards_list())
+    hub.status_cache.pop(iid, None)
+    hub.status_sampled_at.pop(iid, None)
+    hub.health.pop(iid, None)
+    hub._msisdn_tries.pop(iid, None)
+    _line_state_written.pop(iid, None)
+    _line_registered_written.pop(iid, None)
+    await hub.drop_ami(iid)
     _refresh_card_matches()
     if inserted and replacements:
         replacement = next((item for item in replacements if item.get("enabled", True)), None)
@@ -6393,13 +6413,15 @@ async def api_clear_pin(iid: str):
     inst = cfg.get_instance(iid)
     if not inst:
         raise HTTPException(404, "no such instance")
-    had = cfg.clear_pin(str(iid))
-    hub.reset_health(str(iid), "pin_cleared")
-    if await asyncio.to_thread(engine.is_running, str(iid)):
-        await asyncio.to_thread(engine.stop, str(iid))
-        await hub.drop_ami(str(iid))
-        asyncio.create_task(push_status(str(iid)))
-    return {"ok": True, "had_pin": had}
+    return await _stop_instance(str(iid), "pin_cleared", clear_pin=True)
+
+
+def _stop_and_clear_pin(iid):
+    with engine_retirement.line_lock(engine.DATA_DIR, iid):
+        if not cfg.get_instance(iid):
+            raise HTTPException(404, "no such instance")
+        engine._stop_locked(iid)
+        return cfg.clear_pin(iid)
 
 
 @app.post("/api/instances/{iid}/stop")
@@ -6407,20 +6429,50 @@ async def api_instance_stop(iid: str):
     return await _stop_instance(iid, "user_requested")
 
 
-async def _stop_instance(iid: str, cancel_reason: str) -> dict:
-    """Stop one engine without pretending every internal stop disabled VoWiFi."""
-    # Cancel frozen cooldown intent before stopping. Otherwise a pending health recovery can
-    # recreate the line after the explicit/manual operation.
+async def _stop_instance(iid: str, cancel_reason: str, clear_pin=False) -> dict:
+    return await _complete_line_operation(_finish_stop(str(iid), cancel_reason, clear_pin))
+
+
+async def _finish_stop(iid, cancel_reason, clear_pin):
+    # Supersede scheduled recovery before Docker I/O. Preserve the operator's
+    # stop intent if a partial drain leaves the line running but unhealthy.
+    previous = hub.health_for(iid)
+    if previous.get("manual_stop_in_progress"):
+        raise engine_retirement.RetirementError("A stop is already in progress for this line.")
+    pending = dict(previous, frozen_code="shutdown_pending", frozen_reason="Stopping the engine.",
+                   manual_stop_in_progress=True, auto_retrying=False, next_retry_at=None)
+    hub.health[iid] = pending
+    result = {"ok": True}
+    try:
+        if clear_pin:
+            result["had_pin"] = await asyncio.to_thread(_stop_and_clear_pin, iid)
+        else:
+            await asyncio.to_thread(engine.stop, iid)
+    except engine_retirement.RetirementError:
+        if hub.health.get(iid) is pending:
+            pending["manual_stop_in_progress"] = False
+            pending["frozen_reason"] = "Engine shutdown is incomplete."
+            hub.status_cache.pop(iid, None)
+            _record_lifecycle(iid, "recovery_blocked", "shutdown_pending")
+        raise
+    except Exception:
+        if hub.health.get(iid) is pending:
+            hub.health[iid] = previous
+        raise
+    if hub.health.get(iid) is not pending:
+        return result
+    hub.health[iid] = previous
     hub.reset_health(iid, cancel_reason)
-    await asyncio.to_thread(engine.stop, iid)
     # Tear down the AMI client too — otherwise its Manager keeps auto-reconnecting to the
     # now-removed container (and floods a container that later reuses the docker IP).
-    await hub.drop_ami(iid)
     hub.status_cache[str(iid)] = _with_status_activity(str(iid), {
         "state": "STOPPED", "label": status_mod.LABELS["STOPPED"],
         "reason_code": "stopped", "reason": "Stopped.", "detail": {}})
     hub.status_sampled_at[str(iid)] = time.monotonic()
-    return {"ok": True}
+    await hub.drop_ami(iid)
+    if clear_pin:
+        asyncio.create_task(push_status(iid))
+    return result
 
 
 @app.get("/api/instances/{iid}/status")

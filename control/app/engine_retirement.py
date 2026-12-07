@@ -1,9 +1,18 @@
 """Serialize line mutations across the manager, update helper and host installer."""
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import fcntl
 import hashlib
 import os
 from pathlib import Path
+import select
+import time
+
+import docker
+from requests.exceptions import RequestException
+
+
+PREPARE_TIMEOUT = 100
+DOCKER_TIMEOUT = 120
 
 
 class RetirementError(RuntimeError):
@@ -43,9 +52,49 @@ def private_namespace(container):
     return True
 
 
+def prepare_engine(container, command):
+    # docker-py's ordinary attached exec polls the stream without a deadline.
+    # A tty combines the two short diagnostic streams without Docker frame headers.
+    api = container.client.api
+    exec_id = api.exec_create(container.id, command, tty=True)["Id"]
+    deadline = time.monotonic() + PREPARE_TIMEOUT
+    detail = bytearray()
+    with closing(api.exec_start(exec_id, tty=True, socket=True)) as stream:
+        read = getattr(stream, "recv", None) or stream.read
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0 or not select.select([stream], [], [], left)[0]:
+                raise RetirementError("Engine preparation timed out; inspect the line and retry.")
+            block = read(4096)
+            if not block:
+                break
+            detail.extend(block[:180 - len(detail)])
+    status = api.exec_inspect(exec_id)
+    # EOF can arrive just before the daemon publishes the final exec status.
+    while status.get("Running") is True and time.monotonic() < deadline:
+        time.sleep(0.1)
+        status = api.exec_inspect(exec_id)
+    if status.get("Running") is not False or status.get("ExitCode") != 0:
+        reason = detail.decode(errors="replace").strip() or "no shutdown confirmation"
+        raise RetirementError(f"Engine shutdown incomplete: {reason}")
+
+
+@contextmanager
+def docker_shutdown_errors():
+    try:
+        yield
+    except (docker.errors.DockerException, RequestException, OSError) as exc:
+        raise RetirementError(f"Docker could not confirm engine retirement ({type(exc).__name__}); "
+                              "inspect the line before retrying.") from exc
+
+
 def retire(container):
-    """Prepare while PID 1 is alive, let Docker stop it explicitly, then remove by ID."""
-    container.reload()
+    """Use an independent Docker session so slow shutdown never changes polling timeouts."""
+    with docker_shutdown_errors(), closing(docker.from_env(timeout=DOCKER_TIMEOUT)) as client:
+        _retire(client.containers.get(container.id))
+
+
+def _retire(container):
     state = container.status
     if state == "running":
         entrypoint = (container.attrs.get("Config") or {}).get("Entrypoint")
@@ -62,10 +111,7 @@ def retire(container):
         started = container.attrs["State"]["StartedAt"]
         if private_namespace(container):
             command.append("private")
-        result = container.exec_run(command)
-        if result.exit_code != 0:
-            detail = (result.output or b"").decode(errors="replace").strip()[:180] or "no shutdown confirmation"
-            raise RetirementError(f"Engine shutdown incomplete: {detail}")
+        prepare_engine(container, command)
         # Preparation already verified that no tunnel or kernel IPsec state remains.
         # A daemon-controlled stop also inhibits the engine's unless-stopped policy.
         container.reload()
@@ -80,12 +126,10 @@ def retire(container):
 
 
 def retire_managed(client, name, data_dir, expected_id=None):
-    import docker
-
     prefix = "mdd-sim-gateway-engine-"
     if not name.startswith(prefix) or not name[len(prefix):]:
         raise RetirementError("Invalid engine name.")
-    with line_lock(data_dir, name[len(prefix):]):
+    with line_lock(data_dir, name[len(prefix):]), docker_shutdown_errors():
         try:
             c = client.containers.get(name)
         except docker.errors.NotFound:
@@ -101,9 +145,13 @@ def retire_managed(client, name, data_dir, expected_id=None):
 
 if __name__ == "__main__":
     import sys
-    import docker
     client = docker.from_env()
     try:
-        retire_managed(client, sys.argv[1], sys.argv[2])
+        if sys.argv[1] == "--all":
+            owned = {"label": ["io.mdd-sim-gateway.managed=true", "io.mdd-sim-gateway.component=engine"]}
+            for engine in client.containers.list(all=True, filters=owned):
+                retire_managed(client, engine.name, sys.argv[2], expected_id=engine.id)
+        else:
+            retire_managed(client, sys.argv[1], sys.argv[2])
     finally:
         client.close()

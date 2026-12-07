@@ -1,5 +1,7 @@
+import asyncio
 import json
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -146,6 +148,68 @@ class LineDeleteApiTests(unittest.IsolatedAsyncioTestCase):
         clear_messages.assert_not_called()
         clear_calls.assert_not_called()
         self.assertFalse(result["history_deleted"])
+
+    async def test_disconnected_delete_keeps_its_lock_through_storage_cleanup(self):
+        iid = "cancelled-request"
+        entered = threading.Event()
+        release = threading.Event()
+
+        def stop(_iid):
+            entered.set()
+            if not release.wait(5):
+                raise AssertionError("test did not release shutdown")
+
+        with tempfile.TemporaryDirectory() as data, patch.object(engine, "DATA_DIR", data), \
+                patch.object(main.cfg, "get_instance", return_value={"id": iid}), \
+                patch.object(main.cfg, "list_instances", return_value=[]), \
+                patch.object(main.hub, "cards_list", return_value=[]), \
+                patch.object(main.engine, "_stop_locked", side_effect=stop), \
+                patch.object(main.engine, "delete_instance_data") as files, \
+                patch.object(main.cfg, "delete_instance") as config, \
+                patch.object(main.store, "clear_line_states"), patch.object(main.store, "clear_allowance_data"), \
+                patch.object(main.hub, "drop_ami", new=AsyncMock()) as drop, \
+                patch.object(main, "_refresh_card_matches"), patch.object(main.hub, "broadcast", new=AsyncMock()):
+            request = asyncio.create_task(main.api_instance_delete(iid, False, iid))
+            try:
+                self.assertTrue(await asyncio.to_thread(entered.wait, 2))
+                operations = list(main._background_tasks)
+                request.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await request
+                with self.assertRaises(main.engine_retirement.RetirementError):
+                    with main.engine_retirement.line_lock(data, iid):
+                        self.fail("a cancelled waiter released the worker's lock")
+                config.assert_not_called()
+                files.assert_not_called()
+            finally:
+                release.set()
+            await asyncio.gather(*operations)
+            files.assert_called_once_with(iid)
+            config.assert_called_once_with(iid)
+            drop.assert_awaited_once_with(iid)
+
+    async def test_failed_manual_stop_and_pin_clear_hold_recovery_even_after_an_ok_sample(self):
+        for clear_pin in (False, True):
+            iid = "retain-pin"
+            with tempfile.TemporaryDirectory() as data, patch.object(engine, "DATA_DIR", data), \
+                    patch.object(main.cfg, "get_instance", return_value={"id": iid}), \
+                    patch.object(engine, "_stop_locked", side_effect=main.engine_retirement.RetirementError("busy")), \
+                    patch.object(main.cfg, "clear_pin") as clear, \
+                    patch.object(main.hub, "drop_ami", new=AsyncMock()) as drop:
+                with self.assertRaises(main.engine_retirement.RetirementError) as error:
+                    if clear_pin:
+                        await main.api_clear_pin(iid)
+                    else:
+                        await main.api_instance_stop(iid)
+                self.assertEqual((await main.engine_shutdown_pending(None, error.exception)).status_code, 409)
+                for state in ("OK", "REGISTERING"):
+                    sample = main.apply_health(iid, {"id": iid, "retry": {"max": 1, "interval": 5}},
+                                               {"state": state, "detail": {}})
+                    self.assertEqual(sample["reason_code"], "shutdown_pending")
+                    self.assertIsNone(sample["automatic_retry_in"])
+                clear.assert_not_called()
+                drop.assert_not_awaited()
+            main.hub.reset_health(iid, None)
 
     async def test_delete_requires_exact_line_id_confirmation(self):
         with self.assertRaises(main.HTTPException) as raised:

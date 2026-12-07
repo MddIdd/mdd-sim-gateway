@@ -4,6 +4,7 @@ Its shell PID 1 exits when Asterisk exits. Keep Asterisk alive, unload its IMS
 registration module, and verify the namespace before allowing Docker to stop it.
 """
 from collections import namedtuple
+import fcntl
 import os
 from pathlib import Path
 import signal
@@ -29,8 +30,8 @@ def processes():
     return result
 
 
-def run(*cmd):
-    return subprocess.run(cmd, check=True, capture_output=True, timeout=10).stdout
+def run(*cmd, timeout=4):
+    return subprocess.run(cmd, check=True, capture_output=True, timeout=timeout).stdout
 
 
 def xfrm_clear():
@@ -71,7 +72,8 @@ def drain():
     ast = [pid for pid, proc in table.items()
            if proc.parent == 1 and os.path.basename(proc.argv[0]) == b"asterisk"]
     if len(ast) != 1:
-        raise RuntimeError("legacy engine has not reached supervised Asterisk startup")
+        raise RuntimeError("Legacy Asterisk is not ready. Wait for PIN, tunnel and P-CSCF startup, "
+                           "verify 'asterisk -rx \"core show uptime\"' in the engine, then retry.")
     ast_started = table[ast[0]].started
     shells = {pid: proc for pid, proc in table.items() if proc.parent == 1
               and b"/entrypoint.sh" in proc.argv and proc.argv[0] == table[1].argv[0]}
@@ -90,7 +92,7 @@ def drain():
             raise RuntimeError("legacy Asterisk CLI operation is still running")
         module = "res_pjsip_outbound_registration.so"
         if module.encode() in run("asterisk", "-rx", "module show like " + module):
-            run("asterisk", "-rx", "module unload " + module)
+            run("asterisk", "-rx", "module unload " + module, timeout=40)
         listing = run("asterisk", "-rx", "module show like " + module)
         if b"0 modules loaded" not in [line.strip().lower() for line in listing.splitlines()]:
             raise RuntimeError("legacy IMS registration module still active")
@@ -129,6 +131,12 @@ def drain():
 
 if __name__ == "__main__":
     try:
-        drain()
+        # A host timing out or disconnecting does not cancel an already running Docker exec.
+        with open("/run/mdd-legacy-drain.lock", "a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise RuntimeError("A legacy drain is still running; retry when it finishes.")
+            drain()
     except (OSError, subprocess.SubprocessError, RuntimeError) as error:
         sys.exit(str(error) if isinstance(error, RuntimeError) else type(error).__name__)

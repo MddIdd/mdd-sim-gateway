@@ -1,3 +1,4 @@
+import fcntl
 import json
 import os
 import tempfile
@@ -306,6 +307,26 @@ class DockerRootSpaceTests(unittest.TestCase):
 
 
 class ContainerUpdateLaunchTests(unittest.TestCase):
+    def test_concurrent_helpers_preserve_active_status_and_retry_after_exit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp)
+            update = project / "update"
+            update.mkdir()
+            status = project / "orchestrator" / "update-status.json"
+            status.parent.mkdir()
+            status.write_text('{"phase":"backup"}')
+            args = ["updater", "--data", tmp, "--repository", "MddIdd/mdd-sim-gateway", "--version", "1.14.6"]
+            with patch.object(mdd_container_update.sys, "argv", args), \
+                    patch.object(mdd_container_update, "perform") as perform:
+                with (update / "container-update.lock").open("a") as active:
+                    fcntl.flock(active, fcntl.LOCK_EX)
+                    with self.assertRaises(SystemExit):
+                        mdd_container_update.main()
+                    perform.assert_not_called()
+                    self.assertEqual(status.read_text(), '{"phase":"backup"}')
+                mdd_container_update.main()
+                perform.assert_called_once()
+
     def test_control_launches_a_detached_owned_helper_on_both_project_networks(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

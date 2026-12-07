@@ -7,6 +7,7 @@ All notable changes follow Keep a Changelog and Semantic Versioning.
 ### Fixed
 
 - Lines now release ESP workers after a lost tunnel and retain the original disconnect reason. Stopping, replacing or updating a line checks that its tunnel and IMS IPsec state have been released before Docker removes the engine. Incomplete shutdown preserves the container and its data for investigation.
+- A failed manual stop pauses automatic recovery and preserves the saved SIM PIN. An interrupted delete request finishes under the line lock, and older registered engines have more time to unregister during upgrades.
 
 ## [1.14.6] - 2026-12-05
 

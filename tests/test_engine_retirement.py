@@ -13,7 +13,7 @@ import types
 import unittest
 from unittest.mock import Mock, patch
 
-from control.app import engine, engine_retirement, status
+from control.app import engine, engine_retirement, legacy_engine_drain, status
 from engine import supervise
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -39,6 +39,20 @@ def stalled_worker(started):
 
 
 class TunnelShutdownTests(unittest.TestCase):
+    def test_pending_stop_prevents_tunnel_creation_after_authentication(self):
+        env = {"select": select}
+        compile_methods(["state_connected"], env)
+        reader, writer = os.pipe()
+        try:
+            tunnel = types.SimpleNamespace(stop_fd=reader, set_routes=Mock())
+            os.write(writer, b"x")
+            with self.assertRaises(SystemExit):
+                env["state_connected"](tunnel)
+            tunnel.set_routes.assert_not_called()
+        finally:
+            os.close(reader)
+            os.close(writer)
+
     def test_stop_pipe_interrupts_an_ike_request_waiting_for_a_reply(self):
         env = dict(ESP_PROTOCOL=1, select=select, time=time, socket=socket)
         compile_methods(["_send_request_await_response"], env)
@@ -129,47 +143,102 @@ class TunnelShutdownTests(unittest.TestCase):
 
 
 class RetirementTests(unittest.TestCase):
+    def setUp(self):
+        factory = patch.object(engine_retirement.docker, "from_env")
+        self.factory = factory.start()
+        self.addCleanup(factory.stop)
+
     def container(self, state="running"):
         c = Mock()
+        c.id = "original-id"
         c.status = state
         c.attrs = {"Config": {"Entrypoint": ["python3", "/usr/local/bin/supervise.py"]},
                    "HostConfig": {"NetworkMode": "bridge"}, "State": {"StartedAt": "first"}}
-        c.exec_run.return_value = types.SimpleNamespace(exit_code=0, output=b"")
+        self.factory.return_value.containers.get.return_value = c
+        api = c.client.api
+        api.exec_create.return_value = {"Id": "drain-id"}
+        reader, writer = socket.socketpair()
+        writer.close()
+        self.addCleanup(reader.close)
+        api.exec_start.return_value = reader
+        api.exec_inspect.return_value = {"Running": False, "ExitCode": 0}
         c.stop.side_effect = lambda timeout: setattr(c, "status", "exited")
         return c
 
     def test_success_requires_prepare_and_explicit_stop(self):
         c = self.container()
         engine_retirement.retire(c)
-        c.exec_run.assert_called_once_with(["python3", "/usr/local/bin/supervise.py", "prepare"])
+        self.factory.assert_called_once_with(timeout=engine_retirement.DOCKER_TIMEOUT)
+        self.factory.return_value.containers.get.assert_called_once_with("original-id")
+        c.client.api.exec_create.assert_called_once_with(
+            c.id, ["python3", "/usr/local/bin/supervise.py", "prepare"], tty=True)
         c.stop.assert_called_once_with(timeout=-1)
         c.remove.assert_called_once_with()
+        self.factory.return_value.close.assert_called_once()
 
     def test_failed_or_restarted_engine_is_preserved(self):
         for failure in ("pending", "unknown", "restarted", "shared"):
             with self.subTest(failure=failure):
                 c = self.container()
-                if failure == "pending":
-                    c.exec_run.return_value.exit_code = 1
-                elif failure == "unknown":
-                    c.exec_run.return_value.exit_code = None
+                if failure in ("pending", "unknown"):
+                    c.client.api.exec_inspect.return_value["ExitCode"] = 1 if failure == "pending" else None
                 elif failure == "shared":
                     c.attrs["HostConfig"]["NetworkMode"] = "host"
                 else:
                     def restart(*_):
                         c.attrs["State"]["StartedAt"] = "second"
-                        return types.SimpleNamespace(exit_code=0, output=b"")
-                    c.exec_run.side_effect = restart
+                        return {"ExitCode": 0, "Running": False}
+                    c.client.api.exec_inspect.side_effect = restart
                 with self.assertRaises(engine_retirement.RetirementError):
                     engine_retirement.retire(c)
                 c.stop.assert_not_called()
                 c.remove.assert_not_called()
 
+    def test_eof_can_precede_the_daemons_exit_status(self):
+        c = self.container()
+        c.client.api.exec_inspect.side_effect = [{"Running": True, "ExitCode": None},
+                                                 {"Running": False, "ExitCode": 0}]
+        engine_retirement.retire(c)
+        c.stop.assert_called_once_with(timeout=-1)
+        c.remove.assert_called_once_with()
+
+    def test_unresponsive_prepare_is_bounded_and_does_not_stop(self):
+        c = self.container()
+        reader, writer = socket.socketpair()
+        self.addCleanup(writer.close)
+        c.client.api.exec_start.return_value = reader
+        with patch.object(engine_retirement, "PREPARE_TIMEOUT", 0.05):
+            with self.assertRaisesRegex(engine_retirement.RetirementError, "timed out"):
+                engine_retirement.retire(c)
+        self.assertEqual(reader.fileno(), -1)
+        c.stop.assert_not_called()
+        c.remove.assert_not_called()
+
+    def test_docker_stop_timeout_and_api_errors_are_shutdown_pending(self):
+        from requests.exceptions import ReadTimeout
+        from docker.errors import APIError
+        for error in (ReadTimeout(), APIError("daemon unavailable")):
+            c = self.container()
+            c.stop.side_effect = error
+            with self.assertRaises(engine_retirement.RetirementError):
+                engine_retirement.retire(c)
+            c.remove.assert_not_called()
+
     def test_never_started_engine_needs_no_exec(self):
         c = self.container("created")
         engine_retirement.retire(c)
-        c.exec_run.assert_not_called()
+        c.client.api.exec_create.assert_not_called()
         c.remove.assert_called_once_with()
+
+    def test_legacy_startup_refusal_precedes_any_signal_or_unload(self):
+        init = legacy_engine_drain.Process(0, [b"/bin/bash", b"/entrypoint.sh"], "S", "1")
+        with patch.object(legacy_engine_drain, "processes", return_value={1: init}), \
+                patch.object(legacy_engine_drain, "send") as send, \
+                patch.object(legacy_engine_drain, "run") as run:
+            with self.assertRaisesRegex(RuntimeError, "core show uptime"):
+                legacy_engine_drain.drain()
+        send.assert_not_called()
+        run.assert_not_called()
 
     def test_busy_line_does_not_lock_another_line(self):
         with tempfile.TemporaryDirectory() as data, engine_retirement.line_lock(data, "1"):

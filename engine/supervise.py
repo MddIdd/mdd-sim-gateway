@@ -29,7 +29,7 @@ def release_ims(private_namespace):
 
 def prepare(private_namespace):
     with socket.socket(socket.AF_UNIX) as client:
-        client.settimeout(45)
+        client.settimeout(65)
         client.connect(SOCKET)
         client.sendall(b"private\n" if private_namespace else b"prepare\n")
         with client.makefile("rb") as reply:

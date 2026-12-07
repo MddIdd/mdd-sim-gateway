@@ -5780,8 +5780,10 @@ class swu():
                         int(self.child_rekey_period / 60))
 
     def state_connected(self):
-        #set udp 4500 socket (self.socket_nat)
-     
+        # A stop received during the last authentication exchange precedes TUN creation.
+        stop_fd = getattr(self, "stop_fd", None)
+        if stop_fd is not None and select.select([stop_fd], [], [], 0)[0]:
+            raise SystemExit(0)
         self.set_routes()
     
         #set ipsec tunnel handlers
@@ -5866,7 +5868,6 @@ class swu():
                 ctl_f = None
         ctl_src = ctl_f if ctl_f is not None else sys.stdin
         socket_list = [ctl_src, self.socket, self.ike_to_ipsec_decoder]
-        stop_fd = getattr(self, "stop_fd", None)
         if stop_fd is not None:
             socket_list.append(stop_fd)
 
@@ -7429,7 +7430,10 @@ def main():
         nonlocal stopping
         if not stopping:
             stopping = True
-            os.write(stop_writer, b"x")
+            try:
+                os.write(stop_writer, b"x")
+            except OSError:
+                pass
 
     _signal.signal(_signal.SIGTERM, _term)
     _signal.signal(_signal.SIGINT, _term)

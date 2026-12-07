@@ -17,7 +17,7 @@ data=$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/data"}}{
 image=$(docker inspect --format '{{.Image}}' "$control")
 set -- --data /data --version "${version#v}" --repository "${MDD_UPDATE_REPOSITORY:-MddIdd/mdd-sim-gateway}"
 if [ -f "$data/update/network.json" ]; then set -- "$@" --network-config /data/update/network.json; fi
-helper=$(docker create --name mdd-sim-gateway-legacy-transition \
+helper=$(docker create \
   --label io.mdd-sim-gateway.component=update-helper --label io.mdd-sim-gateway.managed=true \
   --network "${MDD_ENGINE_DIRECT_NETWORK:-mdd-sim-gateway-uplink}" --entrypoint python \
   -v /var/run/docker.sock:/var/run/docker.sock -v "$data:/data" -v "$data:$data" \

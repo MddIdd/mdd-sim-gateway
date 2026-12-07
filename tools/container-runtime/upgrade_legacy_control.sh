@@ -4,6 +4,8 @@
 set -eu
 version=${1:?usage: upgrade_legacy_control.sh VERSION}
 repo_dir=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
+profiles="$repo_dir/engine/carrier_profiles.json"
+[ -f "$profiles" ] || { echo "Carrier profiles are missing from the release checkout" >&2; exit 1; }
 control=mdd-sim-gateway-control
 owned=$(docker inspect --format '{{ index .Config.Labels "io.mdd-sim-gateway.managed" }}/{{ index .Config.Labels "io.mdd-sim-gateway.component" }}' "$control")
 [ "$owned" = true/control ] || { echo "Unrecognized Control container" >&2; exit 1; }
@@ -22,6 +24,7 @@ helper=$(docker create \
   --network "${MDD_ENGINE_DIRECT_NETWORK:-mdd-sim-gateway-uplink}" --entrypoint python \
   -v /var/run/docker.sock:/var/run/docker.sock -v "$data:/data" -v "$data:$data" \
   -v "$repo_dir/host:/app/host:ro" -v "$repo_dir/control/app:/app/control/app:ro" \
+  -v "$profiles:/app/engine/carrier_profiles.json:ro" \
   -e MDD_DATA=/data -e "MDD_HOST_DATA=$data" -e PYTHONDONTWRITEBYTECODE=1 \
   "$image" /app/host/mdd_container_update.py "$@")
 # A stopped helper can be removed. Leave a running update alone if the shell disconnects.

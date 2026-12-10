@@ -13,6 +13,7 @@ COPY render.py       /usr/local/bin/render.py
 COPY notify.py       /usr/local/bin/notify.py
 COPY carrier_profiles.json /opt/mdd-sim-gateway/carrier_profiles.json
 COPY templates/      /opt/mdd-sim-gateway/templates/
+COPY supervise.py /usr/local/bin/supervise.py
 COPY entrypoint.sh   /entrypoint.sh
 RUN chmod +x /usr/local/bin/*.py /entrypoint.sh
 
@@ -28,4 +29,4 @@ LABEL io.mdd-sim-gateway.managed="true" \
       org.opencontainers.image.version="${MDD_VERSION}" \
       org.opencontainers.image.source="https://github.com/MddIdd/mdd-sim-gateway" \
       org.opencontainers.image.title="MDD Sim Gateway VoWiFi engine"
-ENTRYPOINT ["/entrypoint.sh"]
+ENTRYPOINT ["python3", "/usr/local/bin/supervise.py"]

@@ -1,3 +1,4 @@
+import fcntl
 import json
 import os
 import tempfile
@@ -306,6 +307,26 @@ class DockerRootSpaceTests(unittest.TestCase):
 
 
 class ContainerUpdateLaunchTests(unittest.TestCase):
+    def test_concurrent_helpers_preserve_active_status_and_retry_after_exit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp)
+            update = project / "update"
+            update.mkdir()
+            status = project / "orchestrator" / "update-status.json"
+            status.parent.mkdir()
+            status.write_text('{"phase":"backup"}')
+            args = ["updater", "--data", tmp, "--repository", "MddIdd/mdd-sim-gateway", "--version", "1.14.6"]
+            with patch.object(mdd_container_update.sys, "argv", args), \
+                    patch.object(mdd_container_update, "perform") as perform:
+                with (update / "container-update.lock").open("a") as active:
+                    fcntl.flock(active, fcntl.LOCK_EX)
+                    with self.assertRaises(SystemExit):
+                        mdd_container_update.main()
+                    perform.assert_not_called()
+                    self.assertEqual(status.read_text(), '{"phase":"backup"}')
+                mdd_container_update.main()
+                perform.assert_called_once()
+
     def test_control_launches_a_detached_owned_helper_on_both_project_networks(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -370,7 +391,7 @@ class ContainerUpdateRollbackTests(unittest.TestCase):
     def test_failed_base_recreation_restores_the_original_compose(self):
         attempts = []
 
-        def compose_up_stub(_compose, wait, _client=None):
+        def compose_up_stub(_compose, wait, _client=None, before_control=None):
             # The first start (new release) fails; the rollback start waits like the real one.
             attempts.append(1)
             if len(attempts) == 1:
@@ -479,7 +500,7 @@ class ContainerUpdateRollbackTests(unittest.TestCase):
                     patch("control.app.operations.create_local_backup",
                           return_value={"name": "backup.tar.gz"}), \
                     patch.object(mdd_container_update, "compose_up",
-                                 side_effect=lambda compose, _wait, _client=None: composes.append(
+                                 side_effect=lambda compose, _wait, _client=None, **kw: composes.append(
                                      compose.read_text())), \
                     patch.object(mdd_container_update, "roll_engines") as rolled, \
                     patch.object(mdd_container_update, "wait_container"):
@@ -507,17 +528,35 @@ class ContainerUpdateRollbackTests(unittest.TestCase):
         client.containers.list.return_value = [running]
         status = Mock()
 
-        with patch.object(mdd_container_update, "recreate_engine") as recreate, \
+        with patch.object(mdd_container_update.engine_retirement, "retire_managed") as retire, \
+                patch.object(mdd_container_update, "recreate_engine") as recreate, \
                 patch.object(mdd_container_update, "wait_container") as wait:
             mdd_container_update.roll_engines(client, "sha256:new", status)
 
         client.containers.list.assert_called_once_with(filters={"label": [
             "io.mdd-sim-gateway.managed=true",
             "io.mdd-sim-gateway.component=engine"]})
-        running.remove.assert_called_once_with(force=True)
+        retire.assert_not_called()
+        running.remove.assert_not_called()
         stopped.remove.assert_not_called()
-        recreate.assert_called_once_with(client, running.name)
+        recreate.assert_called_once_with(client, running.name, running.id)
         wait.assert_called_once_with(client, running.name, "sha256:new", timeout=240)
+
+    def test_rollback_builds_missing_lines_before_starting_the_old_health_poller(self):
+        client = Mock()
+        existing = Mock(status="running")
+        existing.image.id = "old-engine"
+        client.containers.get.side_effect = [existing, mdd_container_update.docker.errors.NotFound("absent")]
+        compose = Path("/data/compose.yaml")
+        old = {"mdd-sim-gateway-engine-kept": "old-engine", "mdd-sim-gateway-engine-lost": "old-engine"}
+        commands = []
+        with patch.object(mdd_container_update, "run", side_effect=lambda command, **_: commands.append(command)):
+            mdd_container_update.compose_up(compose, lambda _: None, before_control=lambda:
+                    mdd_container_update.restore_lines_before_control(client, compose, old))
+        self.assertEqual([cmd[-1] for cmd in commands], ["egress", "lost", "control"])
+        self.assertIn("--no-deps", commands[1])
+        self.assertIn("--rm", commands[1])
+        existing.remove.assert_not_called()
 
     def test_recreate_engine_runs_control_lifecycle_code(self):
         control = Mock()
@@ -526,7 +565,7 @@ class ContainerUpdateRollbackTests(unittest.TestCase):
         client.containers.get.return_value = control
 
         mdd_container_update.recreate_engine(
-            client, "mdd-sim-gateway-engine-line_1")
+            client, "mdd-sim-gateway-engine-line_1", "original")
 
         command = control.exec_run.call_args.args[0]
         self.assertEqual(command[:2], ["python", "-c"])
@@ -540,7 +579,7 @@ class ContainerUpdateRollbackTests(unittest.TestCase):
         client.containers.get.return_value = control
 
         mdd_container_update.recreate_engine(
-            client, "mdd-sim-gateway-engine-line.1")
+            client, "mdd-sim-gateway-engine-line.1", "original")
 
         self.assertEqual(control.exec_run.call_args.args[0][-1], "line.1")
 

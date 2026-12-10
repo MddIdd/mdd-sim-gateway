@@ -932,6 +932,9 @@ class IdleBackoffTests(unittest.TestCase):
                 clock[0] += seconds
                 if len(slept) == 2:              # an operator saves settings mid-wait
                     app.desired_path.write_text('{"changed": true}')
+                    # Advancing the fake clock must advance the watched file as well:
+                    # two immediate writes can share one Linux filesystem clock tick.
+                    os.utime(app.desired_path, (clock[0], clock[0]))
 
             with patch("host.mdd_orchestrator.time.sleep", fake_sleep), \
                     patch("host.mdd_orchestrator.time.time", lambda: clock[0]):

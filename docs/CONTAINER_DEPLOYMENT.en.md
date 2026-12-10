@@ -239,6 +239,8 @@ data directory, and record the current Compose asset and image digests. Named vo
 or rebuildable runtime state and are not a replacement for this backup. To restore on another NAS,
 restore the data directory first and start the matching Compose version.
 
+For the first upgrade from v1.14.5 or v1.14.6, run `sudo sh tools/container-runtime/upgrade_legacy_control.sh TARGET_VERSION` from the verified fixed release source tree. First check `sudo docker exec <engine-container> asterisk -rx 'core show uptime'` for each running legacy line. During the first roughly 150 seconds the old entrypoint may still be waiting for the PIN, tunnel or P-CSCF. Resolve PIN prompts and retry once Asterisk reports uptime. A registered line has up to 40 seconds to unload the registration module. An incomplete drain retains the line for inspection and retry.
+
 ## 8. Update, rollback and removal
 
 The one-click action in System Settings launches a temporary update helper in full-container mode;
@@ -286,17 +288,29 @@ installed kernel drivers are independent of Compose and must be removed separate
 
 Engine containers are created per line by Control and are not part of the Compose project, so deleting
 the project leaves them behind, still attached to `mdd-sim-gateway-engine`; removing that network then
-fails with "Resource is still in use". When uninstalling over SSH, remove the Engines first:
+fails with "Resource is still in use". From the verified source tree containing graceful retirement, stop Control and drain each Engine. Remove the project after this command succeeds. On failure, keep the project and data, address the reported condition and retry.
 
 ```sh
-sudo docker ps -aq --filter "label=io.mdd-sim-gateway.component=engine" | xargs -r sudo docker rm -f
+(
+  set -e
+  control=mdd-sim-gateway-control
+  owned=$(sudo docker inspect --format '{{index .Config.Labels "io.mdd-sim-gateway.managed"}}/{{index .Config.Labels "io.mdd-sim-gateway.component"}}' "$control")
+  test "$owned" = true/control
+  image=$(sudo docker inspect --format '{{.Image}}' "$control")
+  data=$(sudo docker inspect --format '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{end}}{{end}}' "$control")
+  test -f "$PWD/control/app/engine_retirement.py" && test -d "$data" || exit 1
+  sudo docker stop "$control"
+  sudo docker run --rm --network none --entrypoint python \
+    -v /var/run/docker.sock:/var/run/docker.sock -v "$data:/data" \
+    -v "$PWD/control/app:/retirement:ro" "$image" /retirement/engine_retirement.py --all /data
+)
 ```
 
 If relay mode was ever enabled, the relay container and the media network are not part of the
 project either; remove them too:
 
 ```sh
-sudo docker rm -f mdd-sim-gateway-relay
+sudo docker stop mdd-sim-gateway-relay && sudo docker rm mdd-sim-gateway-relay
 sudo docker network rm mdd-sim-gateway-media
 ```
 

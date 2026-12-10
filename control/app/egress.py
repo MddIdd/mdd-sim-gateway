@@ -793,16 +793,20 @@ def probe_current_exit(inst: dict, settings: dict) -> dict | None:
     context = exit_probe_context(inst, settings)
     if context is None:
         return None
+    unanswered = False
     try:
         test_udp_proxy(context["proxy_host"], context["proxy_port"], timeout=8.0)
         reachable = True
+    except UdpProbeUnanswered:
+        reachable = False
+        unanswered = True
     except EgressError:
         reachable = False
     # Probing blocks while the selector/configuration may change. Evidence from the old
     # node must not be charged to its replacement, even when both use the same listener.
     if exit_probe_context(inst, cfg.get_settings()) != context:
         return None
-    return {"context": context, "reachable": reachable}
+    return {"context": context, "reachable": reachable, "unanswered": unanswered}
 
 
 def request_reselect(inst: dict, reason: str, stable_for: float = 0.0) -> str:

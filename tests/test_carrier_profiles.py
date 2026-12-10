@@ -51,6 +51,8 @@ class CarrierProfilesSchemaTests(unittest.TestCase):
             ("engine/Dockerfile.overlay", "COPY carrier_profiles.json /opt/mdd-sim-gateway/carrier_profiles.json"),
             ("control/Dockerfile", "COPY engine/carrier_profiles.json /app/engine/carrier_profiles.json"),
             ("runtime/Dockerfile.control-overlay", "COPY engine/carrier_profiles.json /app/engine/carrier_profiles.json"),
+            ("tools/container-runtime/upgrade_legacy_control.sh", 'profiles="$repo_dir/engine/carrier_profiles.json"'),
+            ("tools/container-runtime/upgrade_legacy_control.sh", '"$profiles:/app/engine/carrier_profiles.json:ro"'),
             ("tools/engine-fingerprint.sh", "carrier_profiles.json"),
         ):
             text = (REPO_ROOT / rel).read_text(encoding="utf-8")

@@ -516,7 +516,7 @@ class ExistingModemCardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, expected)
         reader_binding.assert_called_once_with("VoWiFi Modem modem-b 00 00")
 
-    @patch.object(main.engine, "start", return_value="container-id")
+    @patch.object(main.engine, "start_locked", return_value="container-id")
     @patch.object(main, "_apply_current_hardware_imei", side_effect=lambda inst: inst)
     @patch.object(main, "_live_modem_binding_for_instance")
     @patch.object(main.cfg, "upsert_instance")
@@ -541,7 +541,7 @@ class ExistingModemCardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, "container-id")
         upsert.assert_called_once_with({"id": "2", **binding})
         start.assert_called_once_with(
-            corrected, {}, dev_mounts=False, reason="auto-recover:test")
+            corrected, {}, dev_mounts=False, reason="auto-recover:test", expected_container_id=None)
 
     @patch.object(main, "_modem_identity_for_reader", return_value={
         "hardware_id": "wrong-modem", "iccid": "wrong-card",

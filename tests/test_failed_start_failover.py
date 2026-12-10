@@ -97,14 +97,83 @@ class FailedStartFailoverTests(unittest.IsolatedAsyncioTestCase):
         self.reselect.assert_called_once()
 
     async def test_exit_that_recently_carried_a_registration_is_not_condemned(self):
+        # An opaque proxy that blocks public DNS/STUN (UdpProbeUnanswered) and has never
+        # passed a UDP probe is still shielded briefly after carrying an IMS registration.
+        self.probe.side_effect = egress.UdpProbeUnanswered("no DNS/STUN reply")
         main._remember_exit_carried_ims(self.inst)
         for _ in range(4):
             await self.recover()
         self.assertEqual(self.probe.call_count, 4)
         self.reselect.assert_not_called()
         self.assertNotIn(self.inst["id"], main.hub.exit_ledgers)
-        # The shield is bounded: a node that really died is still walked away from later.
+        # The shield is bounded (5 min): a node that really died is walked away from promptly.
+        self.assertLessEqual(main.EXIT_CARRIED_IMS_SECONDS, 300.0)
         main.hub.exit_carried_ims["us"]["at"] -= main.EXIT_CARRIED_IMS_SECONDS + 1
+        await self.recover()
+        self.assertEqual(main.hub.exit_ledgers[self.inst["id"]]["strikes"], 1)
+
+    async def test_exit_that_previously_passed_udp_probe_switches_without_waiting(self):
+        # A node that already proved it answers public DNS/STUN is not a port-53/STUN
+        # blocking proxy; if it later stops answering (e.g. QUIC/Hysteria2 stall), fail
+        # over immediately instead of waiting out the IMS shield.
+        self.probe.side_effect = egress.UdpProbeUnanswered("no DNS/STUN reply")
+        main._remember_exit_carried_ims(self.inst)
+        main._remember_exit_probe_passed(egress.exit_probe_context(self.inst, self.settings))
+        for _ in range(2):
+            await self.recover()
+            self.reselect.assert_not_called()
+        await self.recover()
+        self.reselect.assert_called_once_with(
+            self.inst, "health-freeze:egress_unavailable", stable_for=0.0)
+        self.assertEqual(main.hub.exit_ledgers[self.inst["id"]]["tried"], ["node-a"])
+
+    async def test_hard_socks_error_is_not_shielded_by_recent_registration(self):
+        # Connection refused / auth failure / ASSOCIATE failure is a broken relay, not
+        # public DNS/STUN filtering.
+        self.probe.side_effect = egress.EgressError("SOCKS5 UDP ASSOCIATE failed")
+        main._remember_exit_carried_ims(self.inst)
+        await self.recover()
+        self.assertEqual(main.hub.exit_ledgers[self.inst["id"]]["strikes"], 1)
+
+    async def test_previous_node_udp_pass_does_not_bypass_shield_for_replacement_node(self):
+        self.probe.side_effect = egress.UdpProbeUnanswered("no DNS/STUN reply")
+        main._remember_exit_probe_passed(egress.exit_probe_context(self.inst, self.settings))
+        self.state["exits"]["us"].update(node="node-b", node_tag="exit-us-1")
+        main._remember_exit_carried_ims(self.inst)
+        await self.recover()
+        self.assertNotIn(self.inst["id"], main.hub.exit_ledgers)
+        self.reselect.assert_not_called()
+
+    async def test_node_rotation_preserves_prior_udp_pass_history(self):
+        # A passes -> rotate to B and B passes -> rotate back to A and register -> A stalls.
+        # A's earlier pass history must survive B passing so A counts strikes immediately.
+        main._remember_exit_probe_passed(egress.exit_probe_context(self.inst, self.settings))
+        self.state["exits"]["us"].update(node="node-b", node_tag="exit-us-1")
+        main._remember_exit_probe_passed(egress.exit_probe_context(self.inst, self.settings))
+        self.state["exits"]["us"].update(node="node-a", node_tag="exit-us-0")
+        main._remember_exit_carried_ims(self.inst)
+        self.probe.side_effect = egress.UdpProbeUnanswered("stalled")
+        await self.recover()
+        self.assertEqual(main.hub.exit_ledgers[self.inst["id"]]["node"], "node-a")
+        self.assertEqual(main.hub.exit_ledgers[self.inst["id"]]["strikes"], 1)
+
+    async def test_config_fingerprint_change_prunes_stale_udp_pass_entries(self):
+        old_ctx = egress.exit_probe_context(self.inst, self.settings)
+        main._remember_exit_probe_passed(old_ctx)
+        self.assertTrue(main._exit_passed_udp_probe(old_ctx))
+        new_ctx = {**old_ctx, "config_fingerprint": "next-fp", "node": "node-b", "node_tag": "exit-us-1"}
+        main._remember_exit_probe_passed(new_ctx)
+        self.assertFalse(main._exit_passed_udp_probe(old_ctx))
+        self.assertTrue(main._exit_passed_udp_probe(new_ctx))
+
+    async def test_reachable_probe_records_pass_so_later_stall_fails_over_immediately(self):
+        main._remember_exit_carried_ims(self.inst)
+        self.probe.side_effect = None
+        self.probe.return_value = 250
+        await self.recover()
+        self.assertTrue(main._exit_passed_udp_probe(
+            egress.exit_probe_context(self.inst, self.settings)))
+        self.probe.side_effect = egress.UdpProbeUnanswered("stalled")
         await self.recover()
         self.assertEqual(main.hub.exit_ledgers[self.inst["id"]]["strikes"], 1)
 

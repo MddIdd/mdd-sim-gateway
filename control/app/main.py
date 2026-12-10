@@ -493,9 +493,13 @@ class Hub:
         self.ok_since: dict[str, float] = {}
         # Country -> the exit (node, config) a line was last seen registered over, and when.
         # Outlives the line's own healthy stretch on purpose: a restart that fails right after
-        # a registration must not let a public DNS/STUN probe condemn the node that just
-        # carried IKE and SIP (issue #275).
+        # a registration must not let an unanswered public DNS/STUN probe condemn a node that
+        # blocks public probes while carrying IKE and SIP (issue #275).
         self.exit_carried_ims: dict[str, dict] = {}
+        # Set of _EXIT_IDENTITY tuples that have answered a public DNS/STUN UDP probe.
+        # Kept per node identity (not one per country) so rotating A -> B -> A retains
+        # A's pass history; superseded config fingerprints for the country are pruned.
+        self.exit_probe_passed: set[tuple] = set()
         # Latest host snapshot, sampled by host_health_poller so HTTP never shells out.
         self.host_snapshot: dict = {}
         self.host_alerts: list[dict] = []
@@ -1791,7 +1795,10 @@ async def proxy_health_poller():
             contexts = {}
             # The operator turned the probe off (issue #275): send nothing through any exit
             # and forget earlier verdicts so re-enabling starts from a clean slate.
-            instances = cfg.list_instances() if proxy_health.enabled(cfg.get_settings()) else []
+            probe_enabled = proxy_health.enabled(cfg.get_settings())
+            if not probe_enabled:
+                hub.exit_probe_passed.clear()
+            instances = cfg.list_instances() if probe_enabled else []
             for inst in instances:
                 iid = str(inst["id"])
                 if (not inst.get("enabled", True) or inst.get("provisioning_state") == "draft"
@@ -1803,9 +1810,12 @@ async def proxy_health_poller():
             hub.proxy_health.prune(context for _, context in contexts.values())
             if contexts:
                 before = [hub.proxy_health.snapshot(context) for _, context in contexts.values()]
-                await asyncio.gather(*(hub.proxy_health.refresh(
+                results = await asyncio.gather(*(hub.proxy_health.refresh(
                     context, lambda iid=iid: _proxy_context(iid))
                     for iid, context in contexts.values()))
+                for (_, context), result in zip(contexts.values(), results):
+                    if isinstance(result, dict) and result.get("state") == "passed":
+                        _remember_exit_probe_passed(context)
                 if before != [hub.proxy_health.snapshot(context) for _, context in contexts.values()]:
                     hub.status_wakeup.set()
         except Exception as exc:
@@ -2550,11 +2560,13 @@ def _judge_exit_failure(iid: str, inst: dict, st: dict, stable_for: float,
     return action
 
 
-# How long a registration over an exit keeps a failed DNS/STUN probe from blaming that exit.
-# The probe asks public resolvers and STUN servers, which some proxies block while carrying
-# IKE on UDP 500/4500 perfectly well; a registration is the stronger evidence. Bounded so a
-# node that really dies afterwards is still walked away from, half an hour later at worst.
-EXIT_CARRIED_IMS_SECONDS = 1800.0
+# How long a recent registration shields an exit whose DNS/STUN probe goes unanswered
+# (issue #275). Applies only when the probe was merely unanswered (not a SOCKS5/relay
+# error) AND the node has never passed a public UDP probe before — once a node has answered
+# DNS/STUN, a sudden probe failure alongside a failed engine start means the exit went dead,
+# not that it blocks public probes. Kept short (5 min) so even an opaque node that dies is
+# walked away from promptly rather than leaving a line offline for ~40 minutes.
+EXIT_CARRIED_IMS_SECONDS = 300.0
 _EXIT_IDENTITY = ("country", "config_fingerprint", "node", "node_tag")
 
 
@@ -2574,6 +2586,29 @@ def _exit_recently_carried_ims(context: dict) -> bool:
     seen = hub.exit_carried_ims.get(str(context.get("country") or "")) or {}
     return (bool(seen) and all(seen.get(key) == context.get(key) for key in _EXIT_IDENTITY)
             and time.monotonic() - float(seen.get("at") or 0) <= EXIT_CARRIED_IMS_SECONDS)
+
+
+def _exit_identity(context: dict | None) -> tuple | None:
+    if not context or not context.get("node") or not context.get("country"):
+        return None
+    return tuple(context.get(key) for key in _EXIT_IDENTITY)
+
+
+def _remember_exit_probe_passed(context: dict | None) -> None:
+    """Note that this exit answered public DNS/STUN at least once."""
+    identity = _exit_identity(context)
+    if identity is None:
+        return
+    country, fingerprint = identity[0], identity[1]
+    hub.exit_probe_passed = {
+        entry for entry in hub.exit_probe_passed
+        if entry[0] != country or entry[1] == fingerprint}
+    hub.exit_probe_passed.add(identity)
+
+
+def _exit_passed_udp_probe(context: dict) -> bool:
+    identity = _exit_identity(context)
+    return identity is not None and identity in hub.exit_probe_passed
 
 
 async def _judge_failed_start_exit(iid: str, inst: dict) -> str:
@@ -2596,14 +2631,18 @@ async def _judge_failed_start_exit(iid: str, inst: dict) -> str:
     if egress.exit_probe_context(inst, cfg.get_settings()) != context:
         return failover.HOLD
     if evidence["reachable"]:
+        _remember_exit_probe_passed(context)
         ledger = hub.exit_ledgers.get(str(iid)) or {}
         if ledger.get("node") == context["node"] and ledger.get("strikes"):
             ledger["strikes"] = 0
             _save_exit_ledgers()
         return failover.HOLD
-    if _exit_recently_carried_ims(context):
-        log.info("line %s failed startup and the %s exit failed its DNS/STUN probe, but node "
-                 "%s carried an IMS registration within the last %d minutes; not blaming it",
+    if (evidence.get("unanswered")
+            and not _exit_passed_udp_probe(context)
+            and _exit_recently_carried_ims(context)):
+        log.info("line %s failed startup and the %s exit got no DNS/STUN reply, but node "
+                 "%s carried an IMS registration within the last %d minutes and has never "
+                 "passed public UDP probes; not blaming it",
                  iid, country.upper(), context["node"], EXIT_CARRIED_IMS_SECONDS // 60)
         return failover.HOLD
     log.warning("line %s failed startup and the current %s exit failed its UDP probe; "
@@ -6495,7 +6534,9 @@ async def api_proxy_health_check(iid: str):
     context = _proxy_context(iid)
     if context is None:
         raise HTTPException(409, "This line does not use a proxy")
-    await hub.proxy_health.refresh(context, lambda: _proxy_context(iid), force=True)
+    result = await hub.proxy_health.refresh(context, lambda: _proxy_context(iid), force=True)
+    if isinstance(result, dict) and result.get("state") == "passed":
+        _remember_exit_probe_passed(context)
     hub.status_wakeup.set()
     return {"proxy_health": hub.proxy_health.snapshot(_proxy_context(iid))}
 

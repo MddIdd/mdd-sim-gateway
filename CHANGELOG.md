@@ -8,6 +8,7 @@ All notable changes follow Keep a Changelog and Semantic Versioning.
 
 - Lines now release ESP workers after a lost tunnel and retain the original disconnect reason. Stopping, replacing or updating a line checks that its tunnel and IMS IPsec state have been released before Docker removes the engine. Incomplete shutdown preserves the container and its data for investigation.
 - A failed manual stop pauses automatic recovery and preserves the saved SIM PIN. An interrupted delete request finishes under the line lock, and older registered engines have more time to unregister during upgrades.
+- Stalled exit nodes (such as Hysteria2/QUIC nodes that stop passing UDP mid-session) now fail over promptly instead of waiting out the 30-minute IMS registration shield: once an exit has answered public DNS/STUN probes, or fails at the SOCKS5 relay level, subsequent probe failures count toward failover immediately, and the fallback shield for probe-blocking exits is reduced from 30 minutes to 5 minutes.
 
 ## [1.14.6] - 2026-12-05
 

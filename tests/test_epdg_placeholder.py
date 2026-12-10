@@ -190,7 +190,7 @@ class HealthTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(main, "_live_modem_binding_for_instance", return_value={}), \
                 patch.object(main, "_live_reader_binding_for_instance", return_value={}), \
                 patch.object(main, "_apply_current_hardware_imei", side_effect=lambda i: i), \
-                patch.object(main.engine, "start", side_effect=egress.EpdgPlaceholderError()):
+                patch.object(main.engine, "start_locked", side_effect=egress.EpdgPlaceholderError()):
             with self.assertRaises(main.HTTPException) as raised:
                 main._start_engine_checked(inst, {})
         self.assertEqual(raised.exception.detail["code"], "epdg_placeholder")

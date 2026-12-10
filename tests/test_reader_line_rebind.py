@@ -40,7 +40,7 @@ class LiveReaderBindingTests(unittest.TestCase):
 
 
 class StartRebindsTests(unittest.TestCase):
-    @patch.object(main.engine, "start", return_value="container-id")
+    @patch.object(main.engine, "start_locked", return_value="container-id")
     @patch.object(main, "_apply_current_hardware_imei", side_effect=lambda inst: inst)
     @patch.object(main, "_live_modem_binding_for_instance", return_value={})
     @patch.object(main.cfg, "line_allowed", return_value=True)
@@ -52,9 +52,10 @@ class StartRebindsTests(unittest.TestCase):
                 patch.object(main.cfg, "upsert_instance", return_value=corrected) as upsert:
             main._start_engine_checked(stale, {}, reason="card-inserted")
         upsert.assert_called_once_with({"id": "4", "reader_port": "1-2.2", "reader_index": 5})
-        start.assert_called_once_with(corrected, {}, dev_mounts=False, reason="card-inserted")
+        start.assert_called_once_with(corrected, {}, dev_mounts=False, reason="card-inserted",
+                                      expected_container_id=None)
 
-    @patch.object(main.engine, "start", return_value="container-id")
+    @patch.object(main.engine, "start_locked", return_value="container-id")
     @patch.object(main, "_apply_current_hardware_imei", side_effect=lambda inst: inst)
     @patch.object(main, "_live_modem_binding_for_instance", return_value={})
     @patch.object(main.cfg, "line_allowed", return_value=True)

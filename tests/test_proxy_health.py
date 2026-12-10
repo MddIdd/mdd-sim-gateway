@@ -329,6 +329,39 @@ class ProxyWarningIntegrationTests(unittest.IsolatedAsyncioTestCase):
         refresh.assert_awaited_once()
         self.assertEqual(refresh.call_args.args[0], context)
 
+    async def test_poller_and_manual_check_record_udp_pass_and_disable_clears_it(self):
+        context = {"country": "gb", "config_fingerprint": "fp", "node": "one",
+                   "node_tag": "exit-gb-0", "proxy_host": "mdd-egress", "proxy_port": 1080}
+        passed = {"state": "passed", "checked_at": 124, "checking": False}
+        main.hub.exit_probe_passed.clear()
+        with patch.object(main.cfg, "get_settings", return_value={}), \
+                patch.object(main.cfg, "list_instances", return_value=[self.inst]), \
+                patch.object(main.hub, "status_cache", {self.inst["id"]: self.base}), \
+                patch.object(main, "_proxy_context", return_value=context), \
+                patch.object(main.hub.proxy_health, "prune"), \
+                patch.object(main.hub.proxy_health, "refresh", new=AsyncMock(return_value=passed)), \
+                patch.object(main.asyncio, "sleep", new=AsyncMock(side_effect=asyncio.CancelledError)):
+            with self.assertRaises(asyncio.CancelledError):
+                await main.proxy_health_poller()
+        self.assertTrue(main._exit_passed_udp_probe(context))
+        # Turning proxy_udp_check off forgets earlier pass verdicts too.
+        with patch.object(main.cfg, "get_settings", return_value={"proxy_udp_check": False}), \
+                patch.object(main.hub.proxy_health, "prune"), \
+                patch.object(main.asyncio, "sleep", new=AsyncMock(side_effect=asyncio.CancelledError)):
+            with self.assertRaises(asyncio.CancelledError):
+                await main.proxy_health_poller()
+        self.assertFalse(main._exit_passed_udp_probe(context))
+        # Manual recheck also records a passing verdict.
+        with patch.object(main.cfg, "get_settings", return_value={}), \
+                patch.object(main.cfg, "get_instance", return_value=self.inst), \
+                patch.object(main, "_cached_line_status", return_value=self.base), \
+                patch.object(main, "_proxy_context", return_value=context), \
+                patch.object(main.hub.proxy_health, "refresh", new=AsyncMock(return_value=passed)), \
+                patch.object(main.hub.proxy_health, "snapshot", return_value=passed):
+            await main.api_proxy_health_check(self.inst["id"])
+        self.assertTrue(main._exit_passed_udp_probe(context))
+        main.hub.exit_probe_passed.clear()
+
     def test_cached_http_status_uses_new_exit_identity_without_network_io(self):
         old = proxy_health.annotate(self.base, self.warning)
         monitor = proxy_health.Monitor()

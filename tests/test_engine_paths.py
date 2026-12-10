@@ -491,7 +491,7 @@ class DiagnosticCaptureTests(unittest.TestCase):
             with patch.object(engine, "_instance_paths", lambda iid: (str(base), str(base))), \
                     patch.object(engine, "capture_diagnostics",
                                  lambda iid, inst, b, reason: order.append(("capture", reason))), \
-                    patch.object(engine, "stop", lambda iid: order.append(("stop", iid)) or True):
+                    patch.object(engine, "_stop_locked", lambda iid, generation: order.append(("stop", iid)) or True):
                 engine.capture_and_stop("1", {"mcc": "310"}, "health-freeze:registering")
         self.assertEqual(order, [("capture", "health-freeze:registering"), ("stop", "1")])
 

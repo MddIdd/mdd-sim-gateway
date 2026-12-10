@@ -239,7 +239,13 @@ Control、Hardware 和 Egress 的命名卷保存运行时 socket 或可重建状
 Docker socket，不使用宿主 PID、网络或特权模式。更新期间不要关闭 NAS；完成后 WebUI 会要求
 重新登录。
 
-执行更新的是**当前运行版本**的助手，所以助手自身的修复要到下一次更新才生效。
+执行更新的是**当前运行版本**的助手。从 v1.14.5 或 v1.14.6 首次升级到包含线路停机修复的版本时，旧助手仍可能强制删除运行中的 Engine。在 Docker 宿主机解压并校验目标 Release 的源码包，从该目录运行以下命令，将 `目标版本号` 替换为该 Release 的实际版本。首次过渡完成后，后续更新可继续使用 WebUI。
+
+```sh
+sudo sh tools/container-runtime/upgrade_legacy_control.sh 目标版本号
+```
+
+旧 Engine 的 PID 1 在启动早期尚未安装停机信号处理器。升级前对每条运行中的旧线路执行 `sudo docker exec <Engine容器名> asterisk -rx 'core show uptime'`。显示运行时间即可继续。若仍在等待 PIN、隧道或 P-CSCF，先等待启动（这三阶段合计约 150 秒），出现 PIN 提示时在界面处理，再检查一次。已注册的线路可预留 40 秒完成注销模块卸载。检查或排空失败时保留容器和数据，待上述命令成功或排除日志报告的问题后，重新执行同一升级命令。
 
 助手报告成功只代表基础容器健康、Engine 已按新镜像重建。如果某条线路在更新期间被健康策略暂时
 停止，Control 会在稍后用新镜像自行恢复它，这时线路可能晚一两分钟才重新注册。
@@ -268,17 +274,28 @@ Docker socket，不使用宿主 PID、网络或特权模式。更新期间不要
 - 手工安装的内核驱动独立于 Compose。卸载应用项目不会移除它们，需要单独卸载。
 
 Engine 容器由 Control 按线路动态创建，不属于 Compose 项目，删除项目不会带走它们，而且它们
-仍连接着 `mdd-sim-gateway-engine` 网络，会让网络删除报 “Resource is still in use”。通过 SSH
-卸载时先删除 Engine，再删除项目：
+仍连接着 `mdd-sim-gateway-engine` 网络，会让网络删除报 “Resource is still in use”。从含停机修复的已校验源码目录执行以下命令。先停止 Control，再逐条排空 Engine。命令成功后可删除项目；出错时保留项目和数据，排除报告的问题后重试。
 
 ```sh
-sudo docker ps -aq --filter "label=io.mdd-sim-gateway.component=engine" | xargs -r sudo docker rm -f
+(
+  set -e
+  control=mdd-sim-gateway-control
+  owned=$(sudo docker inspect --format '{{index .Config.Labels "io.mdd-sim-gateway.managed"}}/{{index .Config.Labels "io.mdd-sim-gateway.component"}}' "$control")
+  test "$owned" = true/control
+  image=$(sudo docker inspect --format '{{.Image}}' "$control")
+  data=$(sudo docker inspect --format '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{end}}{{end}}' "$control")
+  test -f "$PWD/control/app/engine_retirement.py" && test -d "$data" || exit 1
+  sudo docker stop "$control"
+  sudo docker run --rm --network none --entrypoint python \
+    -v /var/run/docker.sock:/var/run/docker.sock -v "$data:/data" \
+    -v "$PWD/control/app:/retirement:ro" "$image" /retirement/engine_retirement.py --all /data
+)
 ```
 
 启用过 relay 模式时，中继容器和媒体网络同样不属于 Compose 项目，也要一并删除：
 
 ```sh
-sudo docker rm -f mdd-sim-gateway-relay
+sudo docker stop mdd-sim-gateway-relay && sudo docker rm mdd-sim-gateway-relay
 sudo docker network rm mdd-sim-gateway-media
 ```
 

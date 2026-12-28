@@ -148,9 +148,10 @@ def download(inst: dict, message_id: int, *, client=None, now: int | None = None
         return {"ok": False, "error": "expired", "final": True, "expired": True}
     store.set_mms_state(message_id, "downloading")
     try:
+        # Check before choosing a modem, including for old rows and manual retries.
+        url = mms_transport.retrieval_url(settings, row["content_location"])
         with _exchange(inst, settings, client, runner) as client:
-            response = client.request("GET", row["content_location"],
-                                      headers=_request_headers(settings))
+            response = client.request("GET", url, headers=_request_headers(settings))
             if response.status != 200:
                 raise mms_transport.MmsTransportError(
                     f"the MMSC answered HTTP {response.status}",

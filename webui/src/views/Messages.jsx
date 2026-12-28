@@ -893,7 +893,7 @@ function MmsContent({ m, id, tr, busy, onDownload }) {
     const sizeText = mms.size ? `${Math.ceil(mms.size / 1024)} KB` : '?'
     const stateText = mms.state === 'notified' ? tr('Waiting to download')
       : mms.state === 'downloading' ? tr('Downloading…')
-      : mms.state === 'failed' ? `${tr('Download failed')}${mms.last_error ? ': ' + mms.last_error : ''}`
+      : mms.state === 'failed' ? `${tr('Download failed')}${mms.last_error ? ': ' + tr(mms.last_error) : ''}`
       : tr('Expired')
     return (
       <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 160 }}>

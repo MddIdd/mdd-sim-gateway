@@ -21,15 +21,18 @@ directly with the prompt-driven binary send, which moves an MMS in about a secon
 from __future__ import annotations
 
 import functools
+import http.client
+import ipaddress
 import json
 import logging
 import os
 import re
+import socket
 import subprocess
 import time
 import xml.etree.ElementTree as ElementTree
 from dataclasses import dataclass, field
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit
 
 log = logging.getLogger("vowifi.mms")
 
@@ -40,6 +43,8 @@ TRANSPORTS = ("auto", "modem", "host")
 DEFAULT_MAX_SIZE = 300 * 1024
 DEFAULT_USER_AGENT = "Android-Mms/2.0"
 MMS_CONTENT_TYPE = "application/vnd.wap.mms-message"
+# Twice the largest MMS size selectable in the line settings.
+MAX_RESPONSE_BYTES = 10 * 1024 * 1024
 
 
 class MmsTransportError(Exception):
@@ -125,6 +130,7 @@ def resolve_settings(inst: dict, *, provider_path: str | None = None) -> dict:
                 "transport": own.get("transport") if own.get("transport") in TRANSPORTS
                 else "auto",
                 "user_agent": str(own.get("user_agent") or DEFAULT_USER_AGENT),
+                "retrieval_origins": own.get("retrieval_origins", []),
                 "detected": detected or None}
     try:
         settings["max_size"] = max(30 * 1024, int(own.get("max_size") or DEFAULT_MAX_SIZE))
@@ -139,47 +145,126 @@ def resolve_settings(inst: dict, *, provider_path: str | None = None) -> dict:
     return settings
 
 
-def parse_proxy(value: str) -> tuple[str, int] | None:
-    text = str(value or "").strip()
-    if not text:
-        return None
-    if "://" in text:
-        parts = urlsplit(text)
-        host, port = parts.hostname or "", parts.port or 80
+def parse_mmsc_url(url: str) -> SplitResult:
+    """Validate before urlsplit can remove whitespace. Both clients speak plain HTTP."""
+    try:
+        if (not isinstance(url, str) or not re.fullmatch(r"[!-~]+", url)
+                or any(c in url for c in '"\\#')):
+            raise ValueError
+        parts = urlsplit(url)
+        # The hostname also becomes a quoted AT argument. Accept no user information,
+        # percent escapes, IPv6 scope IDs or punctuation outside a DNS name or IP.
+        if (parts.scheme != "http" or not parts.hostname or parts.port == 0
+                or not re.fullmatch(r"(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::[0-9]+)?",
+                                    parts.netloc)):
+            raise ValueError
+        host = parts.hostname
+        if ":" in host:
+            host = f"[{ipaddress.IPv6Address(host)}]"
+        else:
+            host = host.removesuffix(".")
+            if not host or len(host) > 253 or not all(
+                    re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+                    for label in host.split(".")):
+                raise ValueError
+        authority = host if parts.port in (None, 80) else f"{host}:{parts.port}"
+        return parts._replace(netloc=authority, path=parts.path or "/")
+    except ValueError:
+        raise MmsTransportError("invalid MMS HTTP address", retryable=False) from None
+
+
+def retrieval_origins(values: list) -> list[str]:
+    """Exact, per-line GET origins. Never infer a wildcard from a carrier domain."""
+    if not isinstance(values, list):
+        raise MmsTransportError("expected a list of MMS download origins", retryable=False)
+    origins = []
+    for value in values:
+        parts = parse_mmsc_url(value)
+        if parts.path != "/" or "?" in value:
+            raise MmsTransportError("MMS download origins cannot include a path or query",
+                                    retryable=False)
+        origin = f"http://{parts.netloc}"
+        if origin not in origins:
+            origins.append(origin)
+    return origins
+
+
+def retrieval_url(settings: dict, location: str) -> str:
+    """Use only the path and query supplied by a notification, even for queued retries."""
+    target = parse_mmsc_url(location)
+    mmsc = parse_mmsc_url(settings.get("mmsc", ""))
+    if target.netloc == mmsc.netloc:
+        trusted = mmsc
     else:
-        host, _, port_text = text.rpartition(":") if ":" in text else (text, "", "80")
-        try:
-            port = int(port_text)
-        except ValueError:
-            return None
-    if not host or not 0 < port < 65536:
+        for origin in retrieval_origins(settings.get("retrieval_origins", [])):
+            trusted = urlsplit(origin)
+            if trusted.netloc == target.netloc:
+                break
+        else:
+            raise MmsTransportError("MMS download origin is not allowed for this line",
+                                    retryable=False)
+    return trusted._replace(path=target.path, query=target.query).geturl()
+
+
+def parse_proxy(value: str) -> tuple[str, int] | None:
+    if not value:
         return None
-    return host, port
+    try:
+        parts = parse_mmsc_url(value if "://" in value else f"http://{value}")
+    except MmsTransportError:
+        return None
+    if parts.path != "/" or "?" in value:
+        return None
+    return parts.hostname, parts.port or 80
 
 
 # ----------------------------- HTTP framing -----------------------------
 
+def valid_header_value(value: str) -> bool:
+    """Allow internal ASCII spaces in field values, including custom phone User-Agents."""
+    return isinstance(value, str) and re.fullmatch(r"[!-~](?:[ -~]*[!-~])?", value) is not None
+
+
 def build_request(method: str, url: str, *, body: bytes = b"", headers: dict | None = None,
                   via_proxy: bool) -> tuple[bytes, str, int]:
     """Serialise one HTTP/1.1 request. Returns (bytes, connect host, connect port)."""
-    parts = urlsplit(url)
-    if parts.scheme != "http" or not parts.hostname:
-        raise MmsTransportError(f"unsupported MMSC URL scheme: {parts.scheme or url!r}",
-                                retryable=False)
-    port = parts.port or 80
-    host_header = parts.hostname + (f":{parts.port}" if parts.port else "")
-    target = url if via_proxy else (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
-    lines = [f"{method} {target} HTTP/1.1", f"Host: {host_header}", "Connection: close"]
+    if method not in ("GET", "POST"):
+        raise MmsTransportError("invalid MMS HTTP method", retryable=False)
+    parts = parse_mmsc_url(url)
+    target = parts.geturl() if via_proxy else parts.path + (f"?{parts.query}" if parts.query else "")
+    lines = [f"{method} {target} HTTP/1.1", f"Host: {parts.netloc}", "Connection: close"]
     for name, value in (headers or {}).items():
+        if (not re.fullmatch(r"[A-Za-z0-9-]+", name) or not valid_header_value(value)
+                or name.lower() in ("host", "connection", "content-length", "transfer-encoding")):
+            raise MmsTransportError("invalid MMS HTTP header", retryable=False)
         lines.append(f"{name}: {value}")
     if method != "GET" or body:
         lines.append(f"Content-Length: {len(body)}")
     head = ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1")
-    return head + body, parts.hostname, port
+    return head + body, parts.hostname, parts.port or 80
+
+
+def _prepare_request(settings: dict, method: str, url: str, body: bytes,
+                     headers: dict | None) -> tuple[bytes, str, int]:
+    if method == "GET":
+        url = retrieval_url(settings, url)
+    elif method != "POST" or url != settings.get("mmsc"):
+        raise MmsTransportError("expected a POST to the configured MMSC", retryable=False)
+    proxy = parse_proxy(settings.get("proxy"))
+    if settings.get("proxy") and not proxy:
+        raise MmsTransportError("invalid MMS proxy", retryable=False)
+    payload, host, port = build_request(method, url, body=body, headers=headers,
+                                        via_proxy=bool(proxy))
+    if proxy:
+        host, port = proxy
+    return payload, host, port
 
 
 def parse_response(raw: bytes) -> tuple[HttpResponse | None, bool]:
     """(response, complete). The response is None until the header block has arrived."""
+    # The modem buffers the wire representation, including chunk framing and headers.
+    if len(raw) > MAX_RESPONSE_BYTES + 65536:
+        raise MmsTransportError("MMS response too large", retryable=False)
     end = raw.find(b"\r\n\r\n")
     if end < 0:
         return None, False
@@ -200,8 +285,12 @@ def parse_response(raw: bytes) -> tuple[HttpResponse | None, bool]:
                 return HttpResponse(int(match.group(1)), headers, bytes(decoded)), False
             try:
                 size = int(body[pos:line_end].split(b";")[0], 16)
+                if size < 0:
+                    raise ValueError
             except ValueError:
                 raise MmsTransportError("the MMSC sent a malformed chunked body") from None
+            if len(decoded) + size > MAX_RESPONSE_BYTES:
+                raise MmsTransportError("MMS response too large", retryable=False)
             if size == 0:
                 return HttpResponse(int(match.group(1)), headers, bytes(decoded)), True
             start = line_end + 2
@@ -210,7 +299,11 @@ def parse_response(raw: bytes) -> tuple[HttpResponse | None, bool]:
             decoded += body[start:start + size]
             pos = start + size + 2
     length = headers.get("content-length")
+    if len(body) > MAX_RESPONSE_BYTES:
+        raise MmsTransportError("MMS response too large", retryable=False)
     if length is not None and length.isdigit():
+        if len(length) > 20 or int(length) > MAX_RESPONSE_BYTES:
+            raise MmsTransportError("MMS response too large", retryable=False)
         complete = len(body) >= int(length)
         return HttpResponse(int(match.group(1)), headers, body[:int(length)]), complete
     # Neither framing: the body runs until the connection closes.
@@ -219,31 +312,76 @@ def parse_response(raw: bytes) -> tuple[HttpResponse | None, bool]:
 
 # ----------------------------- clients -----------------------------
 
+def _connect_host(host: str, port: int, timeout: float, *, public_only: bool) -> socket.socket:
+    """Resolve the actual next hop once and connect only to a checked numeric address."""
+    candidates = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    for _, _, _, _, sockaddr in candidates:
+        address = ipaddress.ip_address(sockaddr[0])
+        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+            address = address.ipv4_mapped
+        if (address.is_loopback or address.is_unspecified or address.is_link_local
+                or address.is_multicast or address.is_reserved
+                or (public_only and not address.is_global)):
+            raise MmsTransportError("MMS destination is not allowed on the host network",
+                                    retryable=False)
+
+    last_error = OSError("no MMS address")
+    for family, kind, protocol, _, sockaddr in candidates:
+        try:
+            sock = socket.socket(family, kind, protocol)
+        except OSError as exc:
+            last_error = exc
+            continue
+        try:
+            sock.settimeout(timeout)
+            sock.connect(sockaddr)
+            return sock
+        except OSError as exc:
+            sock.close()
+            last_error = exc
+    raise last_error
+
+
+def _read_host_response(response: http.client.HTTPResponse) -> HttpResponse:
+    response.begin()
+    if (response.length or 0) > MAX_RESPONSE_BYTES:
+        raise MmsTransportError("MMS response too large", retryable=False, after_send=True)
+    body = bytearray()
+    while chunk := response.read(min(65536, MAX_RESPONSE_BYTES + 1 - len(body))):
+        body.extend(chunk)
+        if len(body) > MAX_RESPONSE_BYTES:
+            raise MmsTransportError("MMS response too large", retryable=False, after_send=True)
+    if response.length:
+        raise MmsTransportError("incomplete MMS response", after_send=True)
+    return HttpResponse(response.status, {k.lower(): v for k, v in response.getheaders()},
+                        bytes(body))
+
+
 class HostHttp:
-    """MMSC HTTP from the host's own network stack."""
+    """One HTTP exchange, with no redirects, implicit environment proxy or netrc credentials."""
 
     name = "host"
 
-    def __init__(self, settings: dict, session=None):
-        import requests  # deferred: only this client needs it
+    def __init__(self, settings: dict):
         self.settings = settings
-        self.session = session or requests.Session()
 
     def request(self, method: str, url: str, *, body: bytes = b"", headers: dict | None = None,
                 timeout: float = 60.0) -> HttpResponse:
-        proxy = parse_proxy(self.settings.get("proxy"))
-        proxies = {"http": f"http://{proxy[0]}:{proxy[1]}"} if proxy else None
+        payload, host, port = _prepare_request(self.settings, method, url, body, headers)
+        # Carrier-only private IPs may belong to unrelated devices on a home LAN.
+        public_only = (self.settings.get("source") == "provider"
+                       and self.settings.get("transport", "auto") == "auto")
+        sent = False
         try:
-            response = self.session.request(method, url, data=body or None,
-                                            headers=headers or {}, proxies=proxies,
-                                            timeout=timeout, allow_redirects=False)
-        except Exception as exc:
-            after_send = type(exc).__name__ in ("ReadTimeout", "ChunkedEncodingError")
-            raise MmsTransportError(f"MMSC request from the host failed: {exc}",
-                                    after_send=after_send) from None
-        return HttpResponse(response.status_code,
-                            {k.lower(): v for k, v in response.headers.items()},
-                            response.content)
+            with _connect_host(host, port, timeout, public_only=public_only) as sock:
+                sock.sendall(payload)
+                sent = True
+                with http.client.HTTPResponse(sock, method=method) as response:
+                    return _read_host_response(response)
+        except (OSError, http.client.HTTPException, ValueError) as exc:
+            # Exception text can include a retrieval token or a server-supplied status line.
+            raise MmsTransportError(f"MMSC request from the host failed ({type(exc).__name__})",
+                                    after_send=sent) from None
 
 
 class ModemCommand:
@@ -485,12 +623,10 @@ class ModemSocketHttp:
 
     def request(self, method: str, url: str, *, body: bytes = b"", headers: dict | None = None,
                 timeout: float = 120.0) -> HttpResponse:
+        payload, host, port = _prepare_request(self.settings, method, url, body, headers)
         if not self.supported():
             raise MmsTransportError("this modem has no embedded TCP/IP stack that the gateway "
                                     "can drive (Quectel AT+QICSGP)", retryable=False)
-        proxy = parse_proxy(self.settings.get("proxy"))
-        payload, host, port = build_request(method, url, body=body, headers=headers,
-                                            via_proxy=bool(proxy))
         limit = self.at.UPLOAD_LIMIT
         if limit is not None and len(payload) > limit:
             raise MmsTransportError(
@@ -498,8 +634,6 @@ class ModemSocketHttp:
                 f"channel (at most {limit // 1024} KB); sending MMS over the modem needs an AT "
                 "port the gateway owns -- see the MMS section of TROUBLESHOOTING",
                 retryable=False)
-        if proxy:
-            host, port = proxy
         deadline = self.clock() + timeout
         try:
             cid, activated = self._context()

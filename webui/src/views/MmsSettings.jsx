@@ -28,6 +28,7 @@ export default function MmsSettings({ id, onClose, showToast }) {
         transport: own.transport || 'auto',
         apn: own.apn || '',
         mmsc: own.mmsc || '',
+        retrieval_origins: Array.isArray(own.retrieval_origins) ? own.retrieval_origins.join('\n') : '',
         proxy: own.proxy || '',
         username: own.username || '',
         password: '',
@@ -55,6 +56,7 @@ export default function MmsSettings({ id, onClose, showToast }) {
         transport: form.transport,
         apn: form.apn,
         mmsc: form.mmsc,
+        retrieval_origins: form.retrieval_origins.split('\n').map((s) => s.trim()).filter(Boolean),
         proxy: form.proxy,
         username: form.username,
         user_agent: form.user_agent,
@@ -66,7 +68,7 @@ export default function MmsSettings({ id, onClose, showToast }) {
       showToast ? showToast(t('MMS settings saved')) : null
       onClose()
     } catch (e) {
-      const msg = t('Save failed') + ': ' + e.message
+      const msg = t('Save failed') + ': ' + t(e.message)
       showToast ? showToast(msg) : alert(msg)
     } finally {
       setSaving(false)
@@ -108,6 +110,16 @@ export default function MmsSettings({ id, onClose, showToast }) {
               <input value={form.mmsc} onChange={setField('mmsc')} placeholder={effective?.mmsc || 'http://...'} style={{ width: '100%' }} />
               <div style={{ fontSize: 11, color: 'var(--text-mute)', marginTop: 4 }}>
                 {t('Leaving this empty uses the carrier settings detected for this SIM.')}
+              </div>
+            </label>
+            <label style={{ display: 'block' }}>
+              <div style={{ fontSize: 12, color: 'var(--text-mute)', marginBottom: 4 }}>{t('Additional MMS download origins')}</div>
+              <textarea rows={2} value={form.retrieval_origins} onChange={setField('retrieval_origins')}
+                placeholder="http://download.example.test:8002" spellCheck={false}
+                style={{ width: '100%', resize: 'vertical' }} />
+              <div style={{ fontSize: 11, color: 'var(--text-mute)', marginTop: 4 }}>
+                {t('Leave empty unless your carrier confirms a separate download host or port.')}
+                {' '}{t('Use one http://host or http://host:port per line.')}
               </div>
             </label>
             <label style={{ display: 'block' }}>

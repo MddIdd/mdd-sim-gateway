@@ -1,11 +1,17 @@
+import asyncio
+import io
 import json
+import os
 import re
+import socket
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from control.app import mms, mms_pdu as m, mms_transport as t, store
+
+PHONE_UA = "Mozilla/5.0 (Linux; Android 14)  Mobile"
 
 PROVIDERS = """<?xml version="1.0"?>
 <serviceproviders format="2.0">
@@ -56,9 +62,97 @@ class SettingsTests(unittest.TestCase):
                          ("proxy.example.test", 3128))
         self.assertIsNone(t.parse_proxy(""))
         self.assertIsNone(t.parse_proxy("host:notaport"))
+        self.assertEqual(t.parse_proxy("[2001:db8::1]:8080"), ("2001:db8::1", 8080))
+        for proxy in ("bad;name:80", 'bad"name', "bad,name", "bad\tname", "http://a@b",
+                      "https://proxy.example.test", "proxy:0", "proxy:65536", "proxy/path"):
+            with self.subTest(proxy=proxy):
+                self.assertIsNone(t.parse_proxy(proxy))
+
+    def test_line_can_approve_exact_download_origins_without_changing_the_mmsc(self):
+        from control.app import main
+        inst = {"id": "1", "mms": {"mmsc": "http://carrier.example.test/send"}}
+        with patch.object(main.cfg, "get_instance", return_value=inst), \
+                patch.object(main.cfg, "upsert_instance", side_effect=lambda obj: obj):
+            view = asyncio.run(main.api_mms_settings_save("1", {"retrieval_origins": [
+                "http://DL.example.test:80/", "http://dl.example.test",
+                "http://carrier.example.test:8002"]}))
+        expected = ["http://dl.example.test", "http://carrier.example.test:8002"]
+        self.assertEqual(view["line"]["retrieval_origins"], expected)
+        self.assertEqual(view["effective"]["retrieval_origins"], expected)
+        self.assertEqual(view["effective"]["mmsc"], inst["mms"]["mmsc"])
+        for url in expected:
+            self.assertEqual(t.retrieval_url(view["effective"], url + "/get"), url + "/get")
+            with self.assertRaises(t.MmsTransportError):
+                t.retrieval_url(t.resolve_settings(inst), url + "/get")
+
+    def test_custom_user_agent_preserves_internal_spaces_and_can_be_cleared(self):
+        from control.app import main
+        with patch.object(main.cfg, "get_instance", return_value={"id": "1"}), \
+                patch.object(main.cfg, "upsert_instance", side_effect=lambda obj: obj):
+            for value in (PHONE_UA, "X", ""):
+                with self.subTest(value=value):
+                    view = asyncio.run(main.api_mms_settings_save("1", {"user_agent": value}))
+                    self.assertEqual(view["line"]["user_agent"], value)
+                    self.assertEqual(view["effective"]["user_agent"], value or t.DEFAULT_USER_AGENT)
+
+    def test_invalid_origins_and_endpoints_are_not_saved(self):
+        from control.app import main
+        with patch.object(main.cfg, "get_instance", return_value={"id": "1"}), \
+                patch.object(main.cfg, "upsert_instance") as save:
+            for body in ({"retrieval_origins": "http://example.test"},
+                         {"retrieval_origins": ["http://*.example.test"]},
+                         {"retrieval_origins": ["http://example.test/get"]},
+                         {"retrieval_origins": ["http://example.test?key=example"]},
+                         {"retrieval_origins": [None]}, {"mmsc": "https://example.test"},
+                         {"proxy": "bad,name:8080"}, {"user_agent": "bad\nvalue"},
+                         {"user_agent": " leading"}, {"user_agent": "trailing "},
+                         {"user_agent": "\tstart"}, {"user_agent": "end\r\n"},
+                         {"user_agent": "bad\x7fvalue"}):
+                with self.subTest(body=body), self.assertRaises(main.HTTPException) as caught:
+                    asyncio.run(main.api_mms_settings_save("1", body))
+                self.assertEqual(caught.exception.status_code, 422)
+            save.assert_not_called()
 
 
 class FramingTests(unittest.TestCase):
+    def test_single_dns_root_dot_is_optional_but_empty_labels_are_invalid(self):
+        settings = {"mmsc": "http://mmsc.example.test./send",
+                    "retrieval_origins": ["http://dl.example.test.:8002"]}
+        self.assertEqual(t.retrieval_url(settings, "http://mmsc.example.test/get"),
+                         "http://mmsc.example.test/get")
+        self.assertEqual(t.retrieval_url(settings, "http://dl.example.test:8002/item"),
+                         "http://dl.example.test:8002/item")
+        self.assertEqual(t.parse_proxy("Proxy.example.test.:8080"), ("proxy.example.test", 8080))
+        for host in (".", ".example.test", "mmsc..example.test", "mmsc.example.test.."):
+            with self.subTest(host=host), self.assertRaises(t.MmsTransportError):
+                t.parse_mmsc_url(f"http://{host}/")
+
+    def test_unsafe_request_components_are_rejected_before_serialisation(self):
+        base = "http://mmsc.example.test/"
+        for proxied in (True, False):
+            for char in ("\r", "\n", "\r\n", "\t", " ", "\x00", "\x7f"):
+                for url, headers in ((base + "m" + char + "1", {}),
+                                     (base, {"X" + char + "Name": "x"})):
+                    with self.subTest(url=url, headers=headers, proxied=proxied):
+                        with self.assertRaises(t.MmsTransportError) as caught:
+                            t.build_request("GET", url, headers=headers, via_proxy=proxied)
+                        self.assertFalse(caught.exception.retryable)
+            for value in (" leading", "trailing ", " ", "a\rb", "a\nb", "a\tb", "a\x00b", "a\x7fb"):
+                with self.subTest(value=value, proxied=proxied):
+                    with self.assertRaises(t.MmsTransportError) as caught:
+                        t.build_request("GET", base, headers={"User-Agent": value}, via_proxy=proxied)
+                    self.assertFalse(caught.exception.retryable)
+        for host in ('bad"name', "bad;name", "bad,name", "bad\\name", "user@host",
+                     "[invalid", "host:0", "host:bad", "host:65536"):
+            with self.subTest(host=host), self.assertRaises(t.MmsTransportError):
+                t.build_request("GET", f"http://{host}/", via_proxy=False)
+
+    def test_proxy_target_is_rebuilt_and_preserves_escaped_path_and_query(self):
+        raw, host, port = t.build_request("GET", "http://MMSC.EXAMPLE.TEST:80/m%201?k=a%2Fb",
+                                          via_proxy=True)
+        self.assertEqual((host, port), ("mmsc.example.test", 80))
+        self.assertTrue(raw.startswith(b"GET http://mmsc.example.test/m%201?k=a%2Fb HTTP/1.1\r\n"))
+
     def test_request_uses_absolute_uri_through_a_proxy(self):
         raw, host, port = t.build_request("GET", "http://mmsc.example.test:8002/?id=1",
                                           headers={"Accept": "*/*"}, via_proxy=True)
@@ -177,10 +271,171 @@ def http_reply(body: bytes) -> bytes:
             b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
 
 
+class HostHttpTests(unittest.TestCase):
+    def setUp(self):
+        self.settings = {**SETTINGS, "proxy": "", "source": "line"}
+        self.url = SETTINGS["mmsc"] + "get?id=example"
+        self.dns = self.enter_patch("socket.getaddrinfo")
+        self.factory = self.enter_patch("socket.socket")
+        self.sock = self.factory.return_value
+        self.sock.__enter__.return_value = self.sock
+        self.sock.makefile.return_value = io.BytesIO(http_reply(b"OK"))
+        self.dns.return_value = [self.answer("10.1.2.3", 8002)]
+
+    def enter_patch(self, name):
+        p = patch(name)
+        self.addCleanup(p.stop)
+        return p.start()
+
+    @staticmethod
+    def answer(ip, port):
+        family = socket.AF_INET6 if ":" in ip else socket.AF_INET
+        addr = (ip, port, 0, 0) if family == socket.AF_INET6 else (ip, port)
+        return family, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", addr
+
+    def test_existing_phone_user_agent_and_root_dot_on_host_download(self):
+        settings = t.resolve_settings({"mms": {**self.settings, "user_agent": PHONE_UA}})
+        client = t.HostHttp(settings)
+        client.request("GET", "http://MMSC.example.test.:8002/get", headers=mms._request_headers(settings))
+        self.dns.assert_called_once_with("mmsc.example.test", 8002, type=socket.SOCK_STREAM)
+        self.assertIn(f"User-Agent: {PHONE_UA}\r\n".encode(), self.sock.sendall.call_args.args[0])
+
+    def test_unapproved_destinations_never_reach_dns_or_a_proxy(self):
+        for proxy in ("", SETTINGS["proxy"]):
+            client = t.HostHttp({**self.settings, "proxy": proxy})
+            for url in ("http://other.example.test/", "http://mmsc.example.test/",
+                        "https://mmsc.example.test:8002/", self.url + "\r\n", "/relative"):
+                with self.subTest(proxy=proxy, url=url):
+                    with self.assertRaises(t.MmsTransportError) as caught:
+                        client.request("GET", url)
+                    self.assertFalse(caught.exception.retryable)
+        self.dns.assert_not_called()
+
+    def test_blocked_answers_reject_the_entire_set_for_direct_and_proxy_connections(self):
+        for proxy in ("", "proxy.example.test:8080"):
+            client = t.HostHttp({**self.settings, "transport": "host", "proxy": proxy})
+            for ip in ("127.0.0.1", "0.0.0.0", "169.254.1.1", "224.0.0.1", "::1", "::",
+                       "fe80::1", "ff02::1", "::ffff:127.0.0.1"):
+                with self.subTest(ip=ip, proxy=proxy):
+                    self.dns.return_value = [self.answer("10.1.2.3", 8002), self.answer(ip, 8002)]
+                    with self.assertRaises(t.MmsTransportError) as caught:
+                        client.request("GET", self.url)
+                    self.assertFalse(caught.exception.retryable)
+        self.factory.assert_not_called()
+
+    def test_private_auto_detected_addresses_require_explicit_host_or_manual_settings(self):
+        settings = {**self.settings, "source": "provider"}
+        for proxy in ("", "proxy.example.test:8080"):
+            with self.subTest(proxy=proxy), self.assertRaises(t.MmsTransportError):
+                t.client_for({**settings, "proxy": proxy}, None).request("GET", self.url)
+        self.factory.assert_not_called()
+        response = t.HostHttp({**settings, "transport": "host"}).request("GET", self.url)
+        self.assertEqual(response.body, b"OK")
+
+    def test_host_retries_only_checked_addresses_and_closes_failed_sockets(self):
+        self.dns.return_value = [self.answer(ip, 8002) for ip in ("10.1.2.4", "10.1.2.3")]
+        failed = Mock()
+        failed.connect.side_effect = OSError("unreachable")
+        self.factory.side_effect = [failed, self.sock]
+        response = t.HostHttp(self.settings).request("GET", self.url)
+        self.assertEqual(response.body, b"OK")
+        self.dns.assert_called_once()
+        failed.close.assert_called_once()
+        self.sock.connect.assert_called_once_with(("10.1.2.3", 8002))
+
+    def test_host_post_keeps_the_mmsc_path_and_detects_a_lost_response(self):
+        mmsc = SETTINGS["mmsc"] + "send"
+        client = t.HostHttp({**self.settings, "mmsc": mmsc})
+        self.sock.makefile.return_value = io.BytesIO(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nx")
+        with self.assertRaises(t.MmsTransportError) as caught:
+            client.request("POST", mmsc, body=b"data")
+        self.assertTrue(caught.exception.after_send)
+        data = self.sock.sendall.call_args.args[0]
+        self.assertTrue(data.startswith(b"POST /send HTTP/1.1\r\n"))
+        self.assertTrue(data.endswith(b"Content-Length: 4\r\n\r\ndata"))
+
+    def test_manual_mmsc_uses_checked_address_without_env_proxy_or_second_lookup(self):
+        with patch.dict(os.environ, {"HTTP_PROXY": "http://other.example.test/"}):
+            response = t.HostHttp(self.settings).request("GET", self.url)
+        self.assertEqual(response.body, b"OK")
+        self.dns.assert_called_once_with("mmsc.example.test", 8002, type=socket.SOCK_STREAM)
+        self.sock.connect.assert_called_once_with(("10.1.2.3", 8002))
+        self.assertIn(b"Host: mmsc.example.test:8002\r\n", self.sock.sendall.call_args.args[0])
+
+    def test_explicit_proxy_is_the_only_next_hop_and_redirects_are_not_followed(self):
+        self.dns.return_value = [self.answer("10.2.3.4", 8080)]
+        self.sock.makefile.return_value = io.BytesIO(
+            b"HTTP/1.1 302 Found\r\nLocation: http://other.example.test/\r\n\r\n")
+        client = t.HostHttp({**self.settings, "proxy": "proxy.example.test:8080"})
+        self.assertEqual(client.request("GET", self.url).status, 302)
+        self.dns.assert_called_once_with("proxy.example.test", 8080, type=socket.SOCK_STREAM)
+        self.sock.connect.assert_called_once_with(("10.2.3.4", 8080))
+        self.assertTrue(self.sock.sendall.call_args.args[0].startswith(b"GET " + self.url.encode()))
+
+    def test_response_limit_applies_with_or_without_a_declared_length(self):
+        for reply in (http_reply(b"12345"), b"HTTP/1.1 200 OK\r\n\r\n12345",
+                      b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n12345\r\n0\r\n\r\n"):
+            self.sock.makefile.return_value = io.BytesIO(reply)
+            with self.subTest(reply=reply), patch.object(t, "MAX_RESPONSE_BYTES", 4):
+                with self.assertRaises(t.MmsTransportError) as caught:
+                    t.HostHttp(self.settings).request("GET", self.url)
+                self.assertFalse(caught.exception.retryable)
+                self.assertTrue(self.sock.makefile.return_value.closed)
+
+    def test_network_and_response_errors_do_not_echo_the_retrieval_token(self):
+        self.sock.sendall.side_effect = OSError(self.url)
+        with self.assertRaises(t.MmsTransportError) as caught:
+            t.HostHttp(self.settings).request("GET", self.url)
+        self.assertTrue(caught.exception.retryable)
+        self.assertNotIn("get?id=", str(caught.exception))
+        self.sock.sendall.side_effect = None
+        self.sock.makefile.return_value = io.BytesIO(self.url.encode())
+        with self.assertRaises(t.MmsTransportError) as caught:
+            t.HostHttp(self.settings).request("GET", self.url)
+        self.assertTrue(caught.exception.after_send)
+        self.assertNotIn("get?id=", str(caught.exception))
+
+
 class ModemSocketTests(unittest.TestCase):
     def client(self, fake):
         return t.ModemSocketHttp(t.ModemCommand("/org/freedesktop/ModemManager1/Modem/0", fake),
                                  SETTINGS, sleep=lambda _s: None)
+
+    def test_rejected_locations_and_proxy_hosts_do_not_touch_the_modem(self):
+        fake = FakeQuectel(b"")
+        client = self.client(fake)
+        for proxy in ("", SETTINGS["proxy"]):
+            client.settings = {**SETTINGS, "proxy": proxy}
+            for url in ("http://other.example.test/", "http://mmsc.example.test/",
+                        'http://bad"name/', "http://bad;name/", SETTINGS["mmsc"] + "a\r\nb",
+                        SETTINGS["mmsc"] + "a b"):
+                with self.subTest(proxy=proxy, url=url):
+                    with self.assertRaises(t.MmsTransportError) as caught:
+                        client.request("GET", url)
+                    self.assertFalse(caught.exception.retryable)
+        for proxy in ('bad"name:80', "bad;name:80", "bad,name:80"):
+            client.settings = {**SETTINGS, "proxy": proxy}
+            with self.assertRaises(t.MmsTransportError):
+                client.request("GET", SETTINGS["mmsc"])
+        self.assertEqual(fake.commands, [])
+
+    def test_an_approved_download_host_does_not_become_a_post_destination(self):
+        fake = FakeQuectel(http_reply(b"ok"))
+        client = self.client(fake)
+        origin = "http://dl.example.test:8080"
+        client.settings = {**SETTINGS, "proxy": "", "retrieval_origins": [origin]}
+        self.assertEqual(client.request("GET", origin + "/file").body, b"ok")
+        self.assertEqual(fake.connected_to, ("dl.example.test", 8080))
+        with self.assertRaises(t.MmsTransportError):
+            client.request("POST", origin + "/send", body=b"example")
+
+    def test_existing_phone_user_agent_on_modem_upload(self):
+        fake = FakeQuectel(http_reply(b"ok"))
+        client = self.client(fake)
+        client.settings = t.resolve_settings({"mms": {**SETTINGS, "user_agent": PHONE_UA}})
+        client.request("POST", SETTINGS["mmsc"], body=b"data",
+                       headers=mms._request_headers(client.settings, t.MMS_CONTENT_TYPE))
+        self.assertIn(f"User-Agent: {PHONE_UA}\r\n".encode(), fake.sent)
 
     def test_get_through_proxy_on_a_new_mms_context(self):
         payload = bytes(range(256)) * 12           # longer than one QIRD read
@@ -193,6 +448,13 @@ class ModemSocketTests(unittest.TestCase):
         self.assertEqual(fake.connected_to, ("192.0.2.10", 8070))
         self.assertTrue(fake.sent.startswith(b"GET http://mmsc.example.test:8002/?id=1 "))
         self.assertIn("AT+QIDEACT=4", fake.commands, "a context it activated is released")
+        self.assertEqual(fake.commands[-1], "AT+QIDEACT=4")
+
+    def test_modem_response_limit_closes_the_session(self):
+        fake = FakeQuectel(http_reply(b"too big"))
+        with patch.object(t, "MAX_RESPONSE_BYTES", 4), self.assertRaises(t.MmsTransportError) as caught:
+            self.client(fake).request("GET", SETTINGS["mmsc"])
+        self.assertFalse(caught.exception.retryable)
         self.assertEqual(fake.commands[-1], "AT+QIDEACT=4")
 
     def test_existing_mms_context_is_reused_and_left_active(self):
@@ -445,6 +707,26 @@ class DownloadTests(unittest.TestCase):
     def tearDown(self):
         self.patch.stop()
         self.temp.cleanup()
+
+    def test_queued_and_manual_retrieval_check_the_current_line_before_opening_a_client(self):
+        mid = self.rec["id"]
+        inst = {"id": "1", "mms": {"mmsc": "http://carrier.example.test/send"}}
+        with patch.object(mms, "open_client") as opened:
+            for manual in (False, True):
+                if manual:
+                    self.assertTrue(store.schedule_mms_download("1", mid, now=2_000))
+                result = mms.download(inst, mid, now=2_000)
+                self.assertFalse(result["ok"])
+                self.assertTrue(result["final"])
+                row = store.mms_for_download(mid)
+                self.assertEqual((row["state"], row["next_attempt_ts"]), ("failed", None))
+                self.assertNotIn("id=abc", row["last_error"])
+            opened.assert_not_called()
+        inst["mms"]["retrieval_origins"] = [SETTINGS["mmsc"]]
+        self.assertTrue(store.schedule_mms_download("1", mid, now=2_100))
+        client = FakeClient([t.HttpResponse(200, {}, retrieve_conf()), t.HttpResponse(204)])
+        self.assertTrue(mms.download(inst, mid, client=client, now=2_100)["ok"])
+        self.assertEqual(client.requests[1][:2], ("POST", inst["mms"]["mmsc"]))
 
     def test_retrieved_mms_is_stored_and_acknowledged(self):
         client = FakeClient([t.HttpResponse(200, {}, retrieve_conf()),

@@ -7188,7 +7188,7 @@ def api_mms_part(iid: str, mid: int, pid: int, download: bool = False):
 
 
 _MMS_SETTING_KEYS = ("enabled", "auto_download", "transport", "apn", "mmsc", "proxy",
-                     "username", "password", "user_agent", "max_size")
+                     "username", "password", "user_agent", "max_size", "retrieval_origins")
 
 
 def _mms_settings_view(inst: dict) -> dict:
@@ -7225,6 +7225,11 @@ async def api_mms_settings_save(iid: str, body: dict):
         value = body[key]
         if key in ("enabled", "auto_download"):
             clean[key] = bool(value)
+        elif key == "retrieval_origins":
+            try:
+                clean[key] = mms_transport.retrieval_origins(value)
+            except mms_transport.MmsTransportError:
+                raise HTTPException(422, "Use one http://host or http://host:port per line.") from None
         elif key == "transport":
             if value not in mms_transport.TRANSPORTS:
                 raise HTTPException(422, "transport must be auto, modem or host")
@@ -7234,12 +7239,19 @@ async def api_mms_settings_save(iid: str, body: dict):
                 clean[key] = max(30 * 1024, min(5 * 1024 * 1024, int(value)))
             except (TypeError, ValueError):
                 raise HTTPException(422, "max_size must be a number of bytes") from None
+        elif key == "user_agent":
+            if value not in (None, "") and not mms_transport.valid_header_value(value):
+                raise HTTPException(422, "Use printable ASCII with no leading or trailing spaces in User-Agent.")
+            clean[key] = value or ""
         else:
             text = str(value or "").strip()
             if any(ch in text for ch in "\"\r\n\0"):
                 raise HTTPException(422, f"{key} contains characters that are not allowed")
-            if key == "mmsc" and text and not text.startswith("http://"):
-                raise HTTPException(422, "the MMSC must be an http:// URL")
+            if key == "mmsc" and text:
+                try:
+                    mms_transport.parse_mmsc_url(text)
+                except mms_transport.MmsTransportError:
+                    raise HTTPException(422, "the MMSC must be a valid http:// URL") from None
             if key == "proxy" and text and mms_transport.parse_proxy(text) is None:
                 raise HTTPException(422, "the MMS proxy must be host:port")
             if key == "password" and not text and current.get("password") \

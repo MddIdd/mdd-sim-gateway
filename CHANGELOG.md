@@ -4,6 +4,17 @@ All notable changes follow Keep a Changelog and Semantic Versioning.
 
 ## [Unreleased]
 
+## [1.14.8] - 2026-12-29
+
+### Security
+
+- MMS downloads on both host and modem networks now require the configured MMSC or an
+  extra download origin approved for that line. Automatic host fallback with detected
+  carrier settings requires a public destination. Downloads reject malformed addresses
+  and oversized responses. Custom MMS User-Agents support printable ASCII with internal spaces.
+  Download hostnames with and without a final DNS root dot are treated as equivalent.
+- Updated the WebUI build dependencies Vite to 6.4.6 and semver to 6.3.2.
+
 ## [1.14.7] - 2026-12-10
 
 ### Fixed
